@@ -8,19 +8,26 @@ a request to a private address, a formula in a downloaded report.
 """
 from __future__ import annotations
 
+import asyncio
+import csv
 import gc
 import io
 import os
+import subprocess
+import sys
+import threading
 import time
 import tracemalloc
 import zipfile
 
+import anyio
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageFile
 
 from server import adminauth as aa
-from server import content, media
+from server import backup, config, content, maintenance, media
 from server import rental_import as ri
 from server.main import app
 
@@ -710,6 +717,9 @@ def test_the_same_import_cannot_be_run_twice_by_a_double_click():
                         headers=csrf())
     assert again.status_code == 200 and again.json()["started"] is False
     assert rentals()["rent-twice"] == created_once
+    begun = aa._connect().execute("SELECT COUNT(*) FROM audit WHERE action='rental.import.started' AND "
+                                  "id > (SELECT MAX(id) FROM audit WHERE action='rental.import.validated')")
+    assert begun.fetchone()[0] == 1
 
 
 # ---------------- what a check leaves behind ----------------
@@ -782,6 +792,8 @@ def test_as_many_pictures_as_there_may_be_are_all_offered():
     """With the long names a camera and three folders give them."""
     names = [f"{'Riyadh showroom ' * 6}/2026-12/{'chair ' * 12}{n:04d}.jpg" for n in range(ri.MAX_ZIP_ENTRIES)]
     assert len(ri.ZipImages(images_zip(dict.fromkeys(names, b""))).names()) == ri.MAX_ZIP_ENTRIES
+    with pytest.raises(ri.ImportError_, match="names are too long"):     # and not that there are more of them
+        ri.ZipImages(images_zip({"x" * 600 + name: b"" for name in names}))
 
 
 def test_a_large_photograph_that_is_not_compressed_is_read_whole():
@@ -809,28 +821,113 @@ def test_a_sheet_that_is_too_large_is_not_read_to_the_end(monkeypatch):
     assert max(taken) <= 1001
 
 
-def workbook_with(more: int) -> bytes:
-    """A workbook of one row, and `more` bytes in it that compress to nothing."""
-    out = io.BytesIO(ri.template_xlsx(["Seating"]))
-    with zipfile.ZipFile(out, "a", zipfile.ZIP_DEFLATED) as z, z.open("xl/more.xml", "w") as fh:
-        for _ in range(more // MB):
-            fh.write(b" " * MB)
+MAIN = b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+
+
+def a_workbook(sheet: bytes = b"", strings: bytes = b"", styles: bytes = b"", more: dict | None = None,
+               says: bytes = b"") -> bytes:
+    """The template with its rows, its shared texts or its styles written by hand."""
+    parts = zipfile.ZipFile(io.BytesIO(ri.template_xlsx(["Seating"])))
+    parts = {name: parts.read(name) for name in parts.namelist()} | (more or {})
+    if sheet:
+        parts["xl/worksheets/sheet1.xml"] = b"<worksheet %s>%s<sheetData>%s</sheetData></worksheet>" % (MAIN, says, sheet)
+    if strings:
+        parts["xl/sharedStrings.xml"] = b"<sst %s>%s</sst>" % (MAIN, strings)
+        parts["[Content_Types].xml"] = parts["[Content_Types].xml"].replace(b"</Types>", (
+            b'<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-'
+            b'officedocument.spreadsheetml.sharedStrings+xml"/></Types>'))
+    parts["xl/styles.xml"] = parts["xl/styles.xml"].replace(b"</styleSheet>", styles + b"</styleSheet>")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        [z.writestr(name, body) for name, body in parts.items()]
     return out.getvalue()
 
 
-def test_a_workbook_that_unpacks_to_far_more_than_it_says_is_refused():
-    """700 KB that become 700 MB took 1.4 GB to open. The longest sheet the
-    form would accept, every cell of 2,000 rows full, unpacks to 29 MB."""
-    assert ri.parse_sheet(workbook_with(35 * MB), "a.xlsx") is not None
-    with pytest.raises(ri.ImportError_, match="too much"):
-        ri.parse_sheet(workbook_with(60 * MB), "a.xlsx")
+@pytest.mark.parametrize("what", [
+    dict(styles=b"<a/>" * 400_000), dict(styles=b"<a " + b" ".join(b"a%x=''" % n for n in range(700_000)) + b"/>"),
+    dict(sheet=b"<row>" + b"<c/>" * 700_000 + b"</row>"), dict(strings=b"<si><t>a</t></si>" * 200_000),
+    dict(more={"xl/more.xml": b" " * 25 * MB}), dict(more={"xl/worksheets/a.xml": b"<!-- worksheet --><a>" + b"<a/>" * 400_000}),
+], ids=["styles", "attributes", "one row", "texts", "size", "called a sheet"])
+def test_a_workbook_that_would_take_the_server_is_refused_unopened(monkeypatch, what):
+    """25 KB of empty styles took 1.5 GB, and 50 KB of empty cells as much."""
+    monkeypatch.setattr("openpyxl.load_workbook", lambda *a, **k: pytest.fail("opened"))
+    blob = a_workbook(**what)
+    assert len(blob) < 4 * MB
+    with pytest.raises(ri.ImportError_, match="holds too much"):
+        ri.parse_sheet(blob, "a.xlsx")
+
+
+def test_the_longest_honest_workbook_is_read():
+    """2,000 rows with every cell as long as the form takes it, formatted as far as column Z, and
+    photographs in the sheet, which are not read."""
+    from openpyxl import Workbook
+
+    long = {"description": 2000, "specifications": 1500}
+    wb = Workbook()
+    wb.active.append(ri.COLUMN_NAMES)
+    for n in range(ri.MAX_ROWS):
+        wb.active.append([f"rent-{n}" if c == "id" else "كرسي فاخر " * (long.get(c, 200) // 10) for c in ri.COLUMN_NAMES])
+    buf = io.BytesIO()
+    wb.save(buf)
+    with zipfile.ZipFile(buf, "a") as z:
+        z.writestr("xl/media/image1.png", b"\x89PNG\r\n\x1a\n" + os.urandom(8 * MB))
+    rows = ri.parse_sheet(buf.getvalue(), "a.xlsx")
+    assert len(rows) == ri.MAX_ROWS and len(rows[-1]["description"]) == 1999
+
+
+def test_rows_that_are_left_out_are_counted_and_not_made(monkeypatch):
+    """4.6 KB that say they are a million rows of 16,384 cells held the website for 17 minutes."""
+    sheet = (b'<row r="1"><c r="A1" t="str"><v>id</v></c><c r="C1" t="str"><v>name</v></c></row>'
+             b'<row r="1048576"><c r="A1048576" t="str"><v>a</v></c><c r="XFD1048576"><v>1</v></c></row>')
+    widest, rows = [], ri._rows
+    with monkeypatch.context() as m:
+        m.setattr(ri, "_rows", lambda sheet: rows([(n, widest.append(len(raw)) or raw) for n, raw in sheet]))
+        ri.parse_sheet(a_workbook(sheet.replace(b"1048576", b"9"), says=b'<dimension ref="A1:XFD9"/>'), "a.xlsx")
+    assert max(widest) == ri.MAX_COLUMNS + 1
+    began = time.process_time()
+    assert ri.parse_sheet(a_workbook(sheet, says=b'<dimension ref="A1:XFD1048576"/>'), "a.xlsx") == [
+        {"_row": 1048576, "id": "a", "name": ""}]
+    assert time.process_time() - began < 4
+    with pytest.raises(ri.ImportError_, match="too many rows"):
+        ri.parse_sheet(a_workbook(sheet.replace(b"1048576", b"99999999")), "a.xlsx")
+
+
+def test_one_long_text_in_every_cell_is_not_read_that_often():
+    cells = b"<row>" + b'<c t="s"><v>0</v></c>' * 70 + b"</row>"
+    blob = a_workbook(cells * 1000, b"<si><t xml:space='preserve'>" + b"a" * 5 * MB + b" </t></si>")
+    tracemalloc.start()
+    try:
+        with pytest.raises(ri.ImportError_, match="too much text"):
+            ri.parse_sheet(blob, "a.xlsx")
+        assert tracemalloc.get_traced_memory()[1] < 60 * MB
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_csv_nobody_can_read_says_where(monkeypatch):
+    for bad in (b'id,name\na,"' + b"x" * 200_000, b'id,name\n"a,b\n' + b"c,d\n" * 50_000):
+        with pytest.raises(ri.ImportError_, match="near line [2-9]"):
+            ri.parse_sheet(bad, "a.csv")
+    # as an old Mac writes it
+    assert ri.parse_sheet(b"id,name\ra,b\r", "a.csv") == [{"_row": 2, "id": "a", "name": "b"}]
+
+
+def test_a_csv_is_not_in_memory_four_times():
+    """One emoji made every letter of it four bytes."""
+    data = "id,name,description\n".encode() + ("a,\U0001f600," + "x" * 5000 + "\n").encode() * 1500
+    tracemalloc.start()
+    try:
+        assert len(ri.parse_sheet(data, "a.csv")) == 1500
+        assert tracemalloc.get_traced_memory()[1] < 14 * MB
+    finally:
+        tracemalloc.stop()
 
 
 def test_a_new_check_replaces_the_one_before_it():
     first, second = (validate(sheet_csv([base_row(id=f"rent-check-{n}")])).json()["token"] for n in "ab")
     assert ri.get_job(first, OWNER) is None and ri.get_job(second, OWNER)
     res = client.post("/api/admin/rentals/import/run", json={"token": first}, headers=csrf())
-    assert res.status_code == 404 and "upload the file again" in res.json()["detail"]
+    assert res.status_code == 404 and "checked another sheet since" in res.json()["detail"]
     assert run_import(second)["counts"]["created"] == 1
 
 
@@ -845,6 +942,65 @@ def test_however_many_people_check_only_the_latest_are_kept():
     held = [ri.stage([], "a.csv", {}, f"person{n}@example.com") for n in range(ri.MAX_STAGED + 3)]
     kept = [bool(ri.get_job(token, f"person{n}@example.com")) for n, token in enumerate(held)]
     assert kept == [False] * 3 + [True] * ri.MAX_STAGED
+
+
+def test_nor_does_it_take_the_result_of_the_last_import_away():
+    """Its list of errors is opened from the window that is still showing it."""
+    token = validate(sheet_csv([base_row(id="rent-was"), base_row(id="Not An Id")])).json()["token"]
+    assert run_import(token)["counts"] == {"created": 1, "updated": 0, "skipped": 0, "failed": 1}
+    assert not ri.get_job(token, OWNER)["results"], "they are written, and need not wait"
+    validate(sheet_csv([base_row(id="rent-now")]))
+    res = client.get("/api/admin/rentals/import/errors", params={"token": token})
+    assert res.status_code == 200 and "not an id" in res.text.lower()
+
+
+@pytest.mark.parametrize("why", ["disk", "restore"])
+def test_an_import_that_stops_half_way_says_what_it_did_not_write(monkeypatch, why):
+    """It said "complete" and that nothing had failed, and the reason was
+    behind a button that is only there when something has."""
+    from server import content
+
+    token = validate(sheet_csv([base_row(id=f"rent-{why}-{n}") for n in range(60)])).json()["token"]
+    write, times = content._write_rentals, []
+
+    def full(products):
+        times.append(1)
+        if len(times) > 1:
+            raise OSError("No space left on device")
+        write(products)
+
+    job = ri.get_job(token, OWNER)
+    ri.start(job)
+    if why == "disk":
+        monkeypatch.setattr(content, "_write_rentals", full)
+        written, said = 25, "import stopped"
+        ri.run_job(job)
+    else:
+        written, said = 0, "being restored"
+        with maintenance.alone():
+            ri.run_job(job)
+    job = client.get("/api/admin/rentals/import/status", params={"token": token}).json()["job"]
+    assert job["counts"] == {"created": written, "updated": 0, "skipped": 0, "failed": 60 - written}
+    assert job["state"] == "done" and job["total"] == 60
+    assert [f["row"] for f in job["failures"]] == list(range(2 + written, 62))
+    assert all(said in f["message"] and f["id"] for f in job["failures"])
+    assert ri.history(1)[0]["failed"] == 60 - written
+    assert sum(name.startswith(f"rent-{why}-") for name in rentals()) == written
+
+
+def test_a_long_import_can_show_its_result_for_half_an_hour(monkeypatch):
+    begun = []
+    monkeypatch.setattr(ri, "run_job", begun.append)
+    token = validate(sheet_csv([base_row(id="rent-slow")])).json()["token"]
+    client.post("/api/admin/rentals/import/run", json={"token": token}, headers=csrf())
+    monkeypatch.undo()
+    begun[0]["created"] -= ri.STAGE_TTL_S + 5
+    ri.run_job(begun[0])
+    assert ri.get_job(token, OWNER)["counts"]["created"] == 1
+
+
+def test_no_pictures_and_an_empty_field_for_them_are_the_same():
+    assert validate(sheet_csv([base_row(id="rent-none")]), zip_bytes=b"").json()["hasZip"] is False
 
 
 def test_an_import_that_has_begun_is_not_let_go(monkeypatch):
@@ -862,8 +1018,9 @@ def test_an_import_that_has_begun_is_not_let_go(monkeypatch):
         ri.stage([], "a.csv", {}, f"person{n}@example.com")
     assert ri.get_job(token, OWNER)["state"] == "running"
     ri.run_job(begun[0])
-    assert ri.get_job(token, OWNER) is None, "over, and more than half an hour old"
     assert "rent-begun" in rentals()
+    begun[0]["created"] -= ri.STAGE_TTL_S + 5
+    assert ri.get_job(token, OWNER) is None, "over, and more than half an hour old"
 
 
 def test_one_that_could_not_begin_can_be_run_again(monkeypatch):
@@ -882,6 +1039,285 @@ def test_one_that_is_run_at_the_last_minute_can_still_show_its_result():
     ri.get_job(token, OWNER)["created"] -= ri.STAGE_TTL_S - 1
     assert run_import(token)["counts"]["created"] == 1
     assert time.time() - ri.get_job(token, OWNER)["created"] < 60
+
+
+# ---------------- the website goes on meanwhile ----------------
+
+class Held:
+    """A check that stops half way, until it is let go on."""
+
+    def __init__(self, monkeypatch):
+        self.begun, self.go, self.results, real = threading.Event(), threading.Event(), [], ri.validate_rows
+
+        def validate_rows(*args):
+            self.begun.set()
+            assert self.go.wait(8), "nobody let it go on"
+            self.results = real(*args)
+            return self.results
+
+        monkeypatch.setattr(ri, "validate_rows", validate_rows)
+
+
+def at_once(work):
+    """Run `work(browser)` with every request on one event loop, as on the server."""
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                     cookies=dict(client.cookies), headers=csrf()) as browser:
+            return await work(browser)
+    return asyncio.run(run())
+
+
+def a_check(browser, sheet, zip_bytes=None):
+    files = {"file": ("items.csv", sheet, "text/csv")}
+    if zip_bytes:
+        files["images"] = ("images.zip", zip_bytes, "application/zip")
+    return browser.post("/api/admin/rentals/import/validate", files=files)
+
+
+async def soon(event):
+    for _ in range(500):
+        if event.is_set():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("it did not begin")
+
+
+def test_visitors_are_answered_while_a_sheet_is_checked(monkeypatch):
+    """All of it was done where every request is answered: a visitor waited
+    34 seconds for the home page, for a file of 119 KB."""
+    held = Held(monkeypatch)
+
+    async def work(browser):
+        check = asyncio.create_task(a_check(browser, sheet_csv([base_row(id="rent-beside")])))
+        await soon(held.begun)
+        home = await browser.get("/")
+        second = await a_check(browser, sheet_csv([base_row(id="rent-second")]))
+        assert not check.done()
+        held.go.set()
+        return home, second, await check
+
+    home, second, first = at_once(work)
+    assert home.status_code == 200 and b"Elite Marcom" in home.content
+    assert second.status_code == 409 and "try again in a minute" in second.json()["detail"]
+    assert first.json()["summary"]["create"] == 1
+    assert run_import(first.json()["token"])["counts"]["created"] == 1
+    assert validate(sheet_csv([base_row(id="rent-second")])).status_code == 200
+
+
+def test_a_browser_that_goes_away_does_not_take_the_files_with_it(monkeypatch):
+    held = Held(monkeypatch)
+    sheet, pictures = sheet_csv([base_row(id="rent-gone", image_1="a.png")]), images_zip({"a.png": png_bytes()})
+
+    async def work(browser):
+        async with anyio.create_task_group() as them:
+            them.start_soon(a_check, browser, sheet, pictures)
+            await soon(held.begun)
+            them.cancel_scope.cancel()
+            asyncio.get_running_loop().call_later(0.2, held.go.set)
+
+    at_once(work)
+    assert held.results[0]["errors"] == [] and held.results[0]["images"] == 1
+    assert validate(sheet).status_code == 200, "and nothing is left locked"
+
+
+def restoring(monkeypatch, wait):
+    """A restore that comes while a sheet is checked: (the check, what became of the restore)."""
+    monkeypatch.setattr(maintenance, "WAIT_S", wait)
+    held, blob, said = Held(monkeypatch), backup.create()[0], []
+
+    def restore():
+        try:
+            said.append(backup.restore(blob, OWNER)["refused"])
+        except backup.BackupError as exc:
+            said.append(exc)
+
+    check = threading.Thread(target=validate, args=(sheet_csv([base_row(id="rent-first")]),))
+    check.start()
+    assert held.begun.wait(5)
+    other = threading.Thread(target=restore)
+    other.start()
+    return held, check, other, said
+
+
+def test_a_restore_waits_for_the_check(monkeypatch):
+    held, check, other, said = restoring(monkeypatch, 8)
+    time.sleep(0.5)
+    assert said == [] and not held.results
+    with pytest.raises(backup.BackupBusy, match="Another backup"):
+        backup.create()                           # and only one of them waits
+    held.go.set()
+    check.join(10), other.join(10)
+    assert held.results[0]["action"] == "create" and said == [0]
+
+
+def test_but_not_for_ever(monkeypatch):
+    held, check, other, said = restoring(monkeypatch, 0.2)
+    other.join(5)
+    assert isinstance(said[0], backup.BackupBusy) and "import is being checked" in str(said[0])
+    held.go.set()
+    check.join(10)
+    assert backup.create()
+
+
+def test_nor_is_a_sheet_checked_while_there_is_a_backup(monkeypatch):
+    """Each may need most of the memory there is."""
+    with maintenance.one_backup():
+        res = validate(sheet_csv([base_row(id="rent-meanwhile")]))
+    assert res.status_code == 409 and "try again in a minute" in res.json()["detail"]
+
+
+def test_a_check_answers_before_the_browser_gives_up(monkeypatch):
+    """Two thousand links that answer nothing were 20 seconds each."""
+    monkeypatch.setattr(ri, "CHECK_MAX_S", 0)
+    monkeypatch.setattr(ri, "fetch_image_url", lambda *a: pytest.fail("too late for that"))
+    d = validate(sheet_csv([base_row(id="rent-late-1", image_1="https://example.com/a.png"),
+                            base_row(id="rent-late-2")])).json()
+    assert "smaller files" in d["rows"][0]["errors"][0]["message"]
+    assert d["rows"][1]["errors"] == []
+
+
+def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch):
+    class Drip:
+        status_code, headers = 200, {"content-type": "image/png"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def iter_bytes(self):
+            for _ in range(1000):
+                yield b"x"
+            pytest.fail("nobody stopped it")
+
+    monkeypatch.setattr(httpx.Client, "stream", lambda *a, **k: Drip())
+    monkeypatch.setattr(ri, "_public_ip", lambda host: None)
+    monkeypatch.setattr(ri, "IMAGE_URL_TIMEOUT_S", 0)
+    with pytest.raises(ri.ImportError_, match="too long"):
+        ri.fetch_image_url("https://example.com/a.png")
+
+
+@pytest.mark.parametrize("name", ["good", "refused", "workbook"])
+def test_what_a_check_needed_goes_back_whichever_thread_it_was(tmp_path, name):
+    """It is one of forty threads now, and each kept what it had used."""
+    cells = [base_row(id=f"rent-{n}", **{f"c{i}": f"{n} {i}" for i in range(180)}) for n in range(1500)]
+    wide = io.StringIO()
+    rows = csv.DictWriter(wide, list(cells[0]))
+    rows.writeheader()
+    rows.writerows(cells + [cells[0]] * (600 if name == "refused" else 0))
+    (tmp_path / "a.csv").write_text(wide.getvalue())
+    if name == "workbook":                        # whose parts refer to each other
+        (tmp_path / "a.csv").write_bytes(a_workbook(styles=b"<cellXfs>" + b"<xf/>" * 100_000 + b"</cellXfs>"))
+    code = """if True:
+        import gc, re, sys, threading
+        import server.main
+        from server import rental_import as ri
+
+        def used():
+            return int(re.search(r"RssAnon:\\s+(\\d+)", open("/proc/self/status").read())[1]) // 1024
+
+        def check(turn, after):
+            turn.wait()
+            try:
+                said = ri.check(open(sys.argv[1], "rb").read(), "a.csv", None, {}, "a") and "good"
+            except ri.ImportError_:
+                said = "refused"
+            finally:
+                after.set()
+            assert (said == "refused") == (sys.argv[2] == "refused")
+            everybody.wait()                      # a thread that has ended gives its own back
+
+        gc.freeze()                               # or it is luck when Python tidies up
+        everybody, was = threading.Barrier(7), used()
+        turns = [threading.Event() for _ in range(7)]
+        [threading.Thread(target=check, args=pair).start() for pair in zip(turns, turns[1:])]
+        turns[0].set()
+        turns[-1].wait()
+        print(used() - was)
+        everybody.wait()
+    """
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "a.csv"), name], cwd=config.BASE_DIR,
+                          capture_output=True, text=True, timeout=100,
+                          env={**os.environ, "EM_RUNTIME_DIR": str(tmp_path / "rt")})
+    assert int(done.stdout) < (12 if name == "refused" else 35), done.stderr
+
+
+def test_a_sheet_of_thousands_of_columns_is_refused():
+    """11 MB of them took 270."""
+    row = base_row(**{f"c{i}": "x" for i in range(ri.MAX_COLUMNS)})
+    names = ",".join(row)
+    with pytest.raises(ri.ImportError_, match="columns"):
+        ri.parse_sheet(f"{names}\n{','.join(row.values())}\n".encode(), "a.csv")
+    # empty ones are what a spreadsheet leaves behind on the right
+    assert ri.parse_sheet(("id,name" + "," * 5000 + "\na,b\n").encode(), "a.csv")
+
+
+# ---------------- a large photograph ----------------
+
+def a_photo(w, h, quality=88) -> bytes:
+    buf = io.BytesIO()
+    Image.effect_noise((w // 8, h // 8), 60).resize((w, h)).convert("RGB").save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("w, h, kind, how", [
+    (8000, 7600, "PNG", {}), (6000, 4300, "JPEG", {"progressive": True}), (8000, 7600, "JPEG", {}),
+    (4000, 3300, "WEBP", {})])
+def test_a_picture_that_is_too_large_is_refused_before_it_is_decoded(monkeypatch, w, h, kind, how):
+    """A few hundred KB can be 700 MB of nothing. What is too large depends on
+    the kind: only an ordinary JPEG can be decoded at half its size."""
+    buf = io.BytesIO()
+    Image.new("L", (w, h)).save(buf, kind, **how)
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
+    with pytest.raises(media.MediaError, match=f"{w} × {h}"):
+        media._open_image(buf.getvalue())
+
+
+@pytest.mark.parametrize("size, most, stored", [((8000, 6000), 120, (2560, 1920)), ((6000, 4000), 195, (2560, 1707))])
+def test_a_photograph_from_a_phone_does_not_take_the_server(tmp_path, size, most, stored):
+    """48 megapixels were 370 MB of the 512, beside whatever else goes on."""
+    (tmp_path / "a.jpg").write_bytes(a_photo(*size))
+    code = """if True:
+        import re, sys
+        import server.main
+        from PIL import Image, WebPImagePlugin
+        from server import media
+
+        def peak():
+            return int(re.search(r"VmHWM:\\s+(\\d+)", open("/proc/self/status").read())[1]) // 1024
+
+        data, was = open(sys.argv[1], "rb").read(), peak()
+        im = media._open_image(data)              # which whoever stores it still has
+        open(sys.argv[2], "wb").write(media._encode(im, "webp"))
+        print(peak() - was)
+    """
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "a.jpg"), str(tmp_path / "a.webp")],
+                          cwd=config.BASE_DIR, capture_output=True, text=True, timeout=100,
+                          env={**os.environ, "EM_RUNTIME_DIR": str(tmp_path / "rt")})
+    assert int(done.stdout) < most, done.stderr
+    assert Image.open(tmp_path / "a.webp").size == stored
+
+
+def test_and_an_ordinary_one_is_stored_exactly_as_before():
+    """Its name in the library is what is in it: a picture that came out
+    differently would be a second one when its sheet is imported again."""
+    data = a_photo(4000, 3000)
+    before = Image.open(io.BytesIO(data)).convert("RGB")
+    before.thumbnail((2560, 2560))
+    buf = io.BytesIO()
+    before.save(buf, "WEBP", quality=82, method=4)
+    assert media._encode(media._open_image(data), "webp") == buf.getvalue()
+
+
+def test_a_photograph_with_a_second_one_inside_is_an_ordinary_jpeg():
+    """As many phones save them. Pillow calls that MPO and not JPEG."""
+    for size in ((640, 480), (7000, 5000)):
+        buf = io.BytesIO()
+        Image.new("RGB", size, "navy").save(buf, "MPO", save_all=True, append_images=[Image.new("RGB", (320, 240))])
+        assert Image.open(io.BytesIO(buf.getvalue())).format == "MPO"
+        stored = Image.open(io.BytesIO(media._encode(media._open_image(buf.getvalue()), "webp")))
+        assert stored.size == (size if size[0] < 2560 else (2560, 1829)), size
 
 
 # ---------------- permissions and CSRF ----------------

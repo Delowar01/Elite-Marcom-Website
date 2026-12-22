@@ -2502,14 +2502,6 @@ async def admin_rentals_reset(request: Request, x_csrf: str | None = Header(defa
 
 # ---------------- rental bulk import ----------------
 
-def _import_err(exc: Exception) -> HTTPException:
-    from .rental_import import ImportError_
-
-    if isinstance(exc, (ImportError_, ValueError)):
-        return HTTPException(status_code=400, detail=str(exc))
-    raise exc
-
-
 @router.get("/api/admin/rentals/import/template")
 async def admin_rental_template(request: Request, format: str = "xlsx"):
     """The template is generated from the rental item itself, so a field that
@@ -2555,34 +2547,22 @@ async def admin_rental_import_validate(request: Request,
 
 async def _rental_import(request: Request, session, file: StarletteUpload,
                          images: StarletteUpload | None, options: dict) -> dict:
-    from . import content, rental_import as ri
+    from . import rental_import as ri
 
     sheet = await file.read(ri.MAX_SHEET_BYTES + 1)
-    zip_images = None
+    given = images is not None and (images.filename or "").strip() and images.size
     try:
-        rows = ri.parse_sheet(sheet, file.filename or "")
-        if images is not None and (images.filename or "").strip() and images.size:
-            zip_images = ri.ZipImages(images.file)
-        products, _ = content.rentals_load()
-        resolver = ri._Resolver(zip_images, session["email"])
-        with maintenance.writing():           # it stores the pictures it finds
-            results = ri.validate_rows(rows, products, resolver, options)
+        # waited for even when the browser is gone: the files are open until then
+        done = await run_in_threadpool(ri.check, sheet, file.filename or "import",
+                                       images.file if given else None, options, session["email"])
     except maintenance.Busy as exc:
-        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "30"})
-    except Exception as exc:
-        raise _import_err(exc)
-    token = ri.stage(results, file.filename or "import", options, session["email"])
-    summary = ri.summarise(results)
+        raise HTTPException(status_code=409 if isinstance(exc, maintenance.Taken) else 503,
+                            detail=str(exc), headers={"Retry-After": "30"})
+    except ri.ImportError_ as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     aa.audit(session, "rental.import.validated", "rentals",
-             {"file": (file.filename or "")[:120], **summary}, _ip_hash(request))
-    preview = [{
-        "row": r["row"], "id": r["id"], "name": r["name"], "category": r["category"],
-        "images": r["images"], "action": r["action"],
-        "errors": r["errors"], "warnings": r["warnings"], "notes": r["notes"],
-    } for r in results]
-    return {"token": token, "summary": summary, "rows": preview,
-            "options": options, "hasZip": zip_images is not None,
-            "zipImages": sorted(zip_images.names())[:50] if zip_images else []}
+             {"file": (file.filename or "")[:120], **done["summary"]}, _ip_hash(request))
+    return done
 
 
 class ImportRunBody(BaseModel):
@@ -2601,7 +2581,8 @@ async def admin_rental_import_run(request: Request, body: ImportRunBody,
     job = ri.get_job(body.token, session["email"])
     if job is None:
         raise HTTPException(status_code=404, detail=(
-            "That import has expired. Please upload the file again."))
+            "That import has expired, or you have checked another sheet since. "
+            "Please upload the file again."))
     if job["state"] == "staged":          # first, for it may fail: then nothing has begun
         aa.audit(session, "rental.import.started", "rentals",
                  {"file": job["filename"][:120], **ri.summarise(job["results"])}, _ip_hash(request))
@@ -2619,8 +2600,10 @@ async def admin_rental_import_status(request: Request, token: str):
     from . import rental_import as ri
 
     job = ri.get_job(token, session["email"])
-    if job is None:
-        raise HTTPException(status_code=404, detail="That import has expired.")
+    if job is None:                       # the website was started again meanwhile
+        raise HTTPException(status_code=404, detail=(
+            "That import is no longer followed here. The items it wrote are in the list; "
+            "check the same sheet again to see what is missing."))
     return {"job": ri.job_public(job)}
 
 

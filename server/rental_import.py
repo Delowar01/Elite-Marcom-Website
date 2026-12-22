@@ -16,6 +16,7 @@ copy of the upload with them.
 from __future__ import annotations
 
 import csv
+import gc
 import io
 import ipaddress
 import json
@@ -28,13 +29,17 @@ import time
 import urllib.parse
 import zipfile
 
-from . import config, maintenance
+from . import config, maintenance, memory
 
 # ---------------- limits ----------------
 
 MAX_ROWS = 2000              # a spreadsheet longer than this is a mistake
 MAX_SHEET_BYTES = 12 * 1024 * 1024
-MAX_SHEET_UNPACKED = 48 * 1024 * 1024     # and a workbook once it is unpacked
+MAX_SHEET_UNPACKED = 24 * 1024 * 1024     # and a workbook once it is unpacked
+MAX_SHEET_MEMORY = 220 * 1024 * 1024      # `_too_much`; 2,000 full rows need half of it
+MAX_CELL = 32_767            # characters, as in Excel
+MAX_COLUMNS = 250            # with a name; the template has 15
+MAX_SHEET_ROW = 1_048_576    # the last one a spreadsheet has
 MAX_ZIP_BYTES = 96 * 1024 * 1024
 MAX_ZIP_ENTRIES = 4000
 MAX_ZIP_UNCOMPRESSED = 320 * 1024 * 1024   # zip-bomb ceiling
@@ -45,8 +50,11 @@ ZIP_READ_BYTES = 2 * 1024 * 1024
 IMAGE_URL_TIMEOUT_S = 20
 MAX_IMAGE_BYTES = 15 * 1024 * 1024         # matches media.LIBRARY_MAX_BYTES
 IMAGE_COLUMNS = 5                          # image_1 … image_5
+#: no picture is begun after this, so there is an answer before the browser and
+#: the proxy in between stop waiting for one (300 s)
+CHECK_MAX_S = 210
 STAGE_TTL_S = 30 * 60
-MAX_STAGED = 8               # checked and not started, of everybody together
+MAX_STAGED = 4               # checked and not started, of everybody together: 24 MB each at most
 BATCH_SIZE = 25
 KEEP_HISTORY = 50
 
@@ -260,7 +268,11 @@ def _cell_text(value) -> str:
         return str(int(value))
     if isinstance(value, bool):
         return "yes" if value else "no"
-    return str(value).strip()
+    return str(value)[:MAX_CELL].strip()
+
+
+#: the first tag of a part, after what may stand before it
+_ROOT_RE = re.compile(rb"(?:\xef\xbb\xbf)?\s*(?:<\?xml[^<>]*>\s*)?<(?:\w+:)?(\w+)")
 
 
 def _rows_from_xlsx(data: bytes) -> list[dict]:
@@ -271,67 +283,99 @@ def _rows_from_xlsx(data: bytes) -> list[dict]:
             "XLSX support needs the openpyxl package. Install the site's requirements "
             "again, or save the sheet as CSV and upload that.")
     try:
-        # what each part says it is: zipfile hands out no more than that
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            unpacked = sum(part.file_size for part in z.infolist())
-        if unpacked > MAX_SHEET_UNPACKED:
+        if _too_much(data):
             raise ImportError_("That workbook holds too much. Please save only the sheet "
                                "with the items, or save it as CSV.")
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            ws = wb["Items"] if "Items" in wb.sheetnames else wb[wb.sheetnames[0]]
+            # as wide as we read, and not as the sheet says it is: every row
+            # is filled up to there, and so is every row that is left out
+            return _rows(enumerate(ws.iter_rows(max_col=MAX_COLUMNS + 1, values_only=True), start=1))
+        finally:
+            wb.close()
     except ImportError_:
         raise
     except Exception:
         raise ImportError_("That file could not be opened as an Excel workbook.")
-    try:
-        ws = wb["Items"] if "Items" in wb.sheetnames else wb[wb.sheetnames[0]]
-        rows = []
-        header: list[str] = []
-        for excel_row, raw in enumerate(ws.iter_rows(values_only=True), start=1):
-            cells = [_cell_text(c) for c in (raw or ())]
-            if not header:
-                if not any(cells):
-                    continue
-                header = [_norm_header(c) for c in cells]
-                continue
-            if not any(cells):
-                continue
-            rows.append({"_row": excel_row,
-                         **{h: c for h, c in zip(header, cells) if h}})
-            if len(rows) > MAX_ROWS:
-                raise ImportError_(f"That sheet has more than {MAX_ROWS} rows. "
-                                   "Please split it into smaller files.")
+
+
+def _too_much(data: bytes) -> bool:
+    """Whether a workbook would take more memory than there is, before it is
+    opened. Its size says little: 25 KB of nothing but empty styles took 1.5 GB.
+    It is the tags that cost, up to 350 bytes each in a sheet and 640 in the
+    parts that are read as a whole, and their attributes, up to 380."""
+    from . import backup, media
+
+    total = memory_needed = 0
+    with backup._Archive(io.BytesIO(data), ZIP_READ_BYTES) as z:
+        for part in z.infolist():
+            with z.open(part) as fh:
+                piece = fh.read(4096)
+                if media._sniff(piece):
+                    continue                      # a picture in it is not read
+                total += part.file_size           # zipfile hands out no more than that
+                if total > MAX_SHEET_UNPACKED:
+                    return True
+                root = _ROOT_RE.match(piece)
+                a_tag = 350 if root and root[1] in (b"worksheet", b"sst") else 640
+                while piece:
+                    memory_needed += a_tag * piece.count(b"<") + 380 * piece.count(b"=")
+                    piece = fh.read(256 * 1024)
+            if memory_needed > MAX_SHEET_MEMORY:
+                return True
+    return False
+
+
+def _rows(sheet) -> list[dict]:
+    """[{column: text}] out of (row number, its cells): the first row with
+    anything in it names the columns."""
+    rows: list[dict] = []
+    header: list[str] = []
+    text = 0
+    for number, raw in sheet:
+        if number > MAX_SHEET_ROW:
+            raise ImportError_("That sheet has too many rows. Please split it into smaller files.")
+        if not raw or raw.count(None) == len(raw):
+            continue
+        cells = [_cell_text(c) for c in raw[:MAX_COLUMNS + 1]]
+        if not any(cells):
+            continue
         if not header:
-            raise ImportError_("That sheet has no header row.")
-        return rows
-    finally:
-        wb.close()
+            header = [_norm_header(c) for c in cells]
+            if sum(map(bool, header)) > MAX_COLUMNS:
+                raise ImportError_(f"That sheet has more than {MAX_COLUMNS} columns. Please keep "
+                                   "only the ones the template has.")
+            continue
+        # one long text can be in every cell of a small workbook
+        text += sum(map(len, cells))
+        if text > MAX_SHEET_BYTES:
+            raise ImportError_("That sheet holds too much text. Please split it into smaller files.")
+        rows.append({"_row": number, **{h: c for h, c in zip(header, cells) if h}})
+        if len(rows) > MAX_ROWS:
+            raise ImportError_(f"That sheet has more than {MAX_ROWS} rows. "
+                               "Please split it into smaller files.")
+    if not header:
+        raise ImportError_("That sheet has no header row.")
+    return rows
 
 
 def _rows_from_csv(data: bytes) -> list[dict]:
-    text = data.decode("utf-8-sig", errors="replace")
-    sample = text[:4096]
+    sample = data[:16384].decode("utf-8-sig", errors="replace")[:4096]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
     except csv.Error:
         dialect = csv.excel
-    reader = csv.reader(io.StringIO(text), dialect)
-    rows: list[dict] = []
-    header: list[str] = []
-    for excel_row, cells in enumerate(reader, start=1):
-        cells = [c.strip() for c in cells]
+    # a line at a time: all of it as text is up to four times as much again
+    reader = csv.reader(io.TextIOWrapper(io.BytesIO(data), "utf-8-sig", errors="replace", newline=""),
+                        dialect)
+    try:
         # the template writes its notes as leading "# …" lines
-        if not any(cells) or cells[0].startswith("#"):
-            continue
-        if not header:
-            header = [_norm_header(c) for c in cells]
-            continue
-        rows.append({"_row": excel_row, **{h: c for h, c in zip(header, cells) if h}})
-        if len(rows) > MAX_ROWS:
-            raise ImportError_(f"That file has more than {MAX_ROWS} rows. "
-                               "Please split it into smaller files.")
-    if not header:
-        raise ImportError_("That file has no header row.")
-    return rows
+        return _rows((n, raw) for n, raw in enumerate(reader, start=1)
+                     if not (raw and raw[0].lstrip().startswith("#")))
+    except csv.Error:
+        raise ImportError_(f"That file could not be read near line {reader.line_num}: a cell is too "
+                           "long, or a quotation mark is not closed.")
 
 
 def parse_sheet(data: bytes, filename: str) -> list[dict]:
@@ -369,7 +413,8 @@ class ZipImages:
         try:
             self._zf = backup._Archive(source, ZIP_READ_BYTES)
         except backup.BackupTooLarge:
-            raise ImportError_(f"The ZIP holds more than {MAX_ZIP_ENTRIES} files.")
+            raise ImportError_(f"The ZIP holds more than {MAX_ZIP_ENTRIES} files, or their names "
+                               "are too long.")
         except Exception:
             raise ImportError_("That file could not be opened as a ZIP archive.")
         self._by_name: dict[str, str] = {}
@@ -465,9 +510,11 @@ def fetch_image_url(url: str) -> bytes:
                 ctype = (res.headers.get("content-type") or "").split(";")[0].strip().lower()
                 if ctype and not ctype.startswith("image/"):
                     raise ImportError_(f"That link is {ctype or 'not an image'}, not an image.")
-                buf = bytearray()
+                buf, began = bytearray(), time.monotonic()
                 for chunk in res.iter_bytes():
                     buf += chunk
+                    if time.monotonic() - began > IMAGE_URL_TIMEOUT_S:
+                        raise ImportError_("That image took too long to download.")
                     if len(buf) > MAX_IMAGE_BYTES:
                         raise ImportError_("That image is larger than 15 MB.")
                 return bytes(buf)
@@ -487,9 +534,10 @@ class _Resolver:
     once per distinct reference — a picture named by ten rows is fetched and
     stored once."""
 
-    def __init__(self, zip_images: ZipImages | None, by: str):
+    def __init__(self, zip_images: ZipImages | None, by: str, until: float = float("inf")):
         self.zip = zip_images
         self.by = by
+        self.until = until
         self.cache: dict[str, str] = {}
         self.downloads = 0
 
@@ -513,6 +561,9 @@ class _Resolver:
             elif not (config.PUBLIC_DIR / ref.lstrip("/")).is_file():
                 raise ImportError_(f"“{ref}” is not a file on the site.")
             return ref
+        if time.monotonic() >= self.until:
+            raise ImportError_("There was no time left for this picture. Please split the sheet into "
+                               "smaller files, and send pictures as a ZIP rather than as links.")
         if "://" in ref or ref.lower().startswith("www."):
             url = ref if "://" in ref else "https://" + ref
             data = fetch_image_url(url)
@@ -812,12 +863,47 @@ def summarise(results: list[dict]) -> dict:
     }
 
 
+# ---------------- one check, from the upload to the preview ----------------
+
+def check(sheet: bytes, filename: str, archive, options: dict, by: str) -> dict:
+    """Everything between the upload and the preview, on a worker thread: the
+    website goes on answering meanwhile. `archive` is the open file with the
+    pictures, or None. One at a time, and what it needed goes back."""
+    try:
+        try:
+            with maintenance.one_check():
+                return _check(sheet, filename, archive, options, by)
+        except (ImportError_, ValueError) as exc:
+            why = str(exc)                        # and not what it was reading
+        raise ImportError_(why)
+    finally:
+        gc.collect()                              # a workbook's parts refer to each other
+        memory.give_back()
+
+
+def _check(sheet: bytes, filename: str, archive, options: dict, by: str) -> dict:
+    from . import content
+
+    until = time.monotonic() + CHECK_MAX_S
+    rows = parse_sheet(sheet, filename)
+    pictures = ZipImages(archive) if archive is not None else None
+    products, _ = content.rentals_load()
+    with maintenance.writing():                   # it stores the pictures it finds
+        results = validate_rows(rows, products, _Resolver(pictures, by, until), options)
+    shown = ("row", "id", "name", "category", "images", "action", "errors", "warnings", "notes")
+    return {"token": stage(results, filename, options, by), "summary": summarise(results),
+            "rows": [{key: r[key] for key in shown} for r in results], "options": options,
+            "hasZip": pictures is not None,
+            "zipImages": sorted(pictures.names())[:50] if pictures else []}
+
+
 # ---------------- staged jobs ----------------
 #
 # What waits between the check and the import is the checked rows. The archive
 # is not among them: its pictures are in the library by then, and nothing reads
 # it again. It used to wait too, for half an hour, up to 96 MB for every time
-# somebody corrected a cell and checked once more.
+# somebody corrected a cell and checked once more. Once they are written the
+# rows go too, and only what became of them stays.
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
@@ -837,14 +923,15 @@ def stage(results: list[dict], filename: str, options: dict, by: str) -> str:
     token = secrets.token_urlsafe(18)
     with _jobs_lock:
         for old, job in list(_jobs.items()):
-            if _over(job) or (job["by"] == by and job["state"] != "running"):
+            if _over(job) or (job["by"] == by and job["state"] == "staged"):
                 del _jobs[old]
-        waiting = [old for old, job in _jobs.items() if job["state"] != "running"]
+        waiting = [old for old, job in _jobs.items() if job["state"] == "staged"]
         for old in waiting[:max(0, len(waiting) - MAX_STAGED + 1)]:      # the oldest first
             del _jobs[old]
         _jobs[token] = {
             "created": time.time(), "by": by, "filename": filename,
-            "options": options, "results": results,
+            "options": options, "results": results, "rows": len(results),
+            "total": sum(1 for r in results if r["action"] in ("create", "update")),
             "state": "staged", "done": 0,
             "counts": {"created": 0, "updated": 0, "skipped": 0, "failed": 0},
             "failures": [], "started": 0, "finished": 0,
@@ -865,20 +952,19 @@ def get_job(token: str, by: str) -> dict | None:
 
 def start(job: dict) -> bool:
     """Say that this import has begun, once: a second click is told no. From
-    here it stays until it is over, and for half an hour from now."""
+    here it stays until it is over, and for half an hour after."""
     with _jobs_lock:
         if job["state"] != "staged":
             return False
         job["state"] = "running"
-        job["created"] = time.time()
-        job["started"] = int(job["created"])
+        job["started"] = int(time.time())
         return True
 
 
 def job_public(job: dict) -> dict:
     return {
         "state": job["state"], "done": job["done"],
-        "total": sum(1 for r in job["results"] if r["action"] in ("create", "update")),
+        "total": job["total"],
         "counts": dict(job["counts"]), "filename": job["filename"],
         "failures": job["failures"][:200],
     }
@@ -926,7 +1012,8 @@ def run_job(job: dict) -> None:
     """Write the rows of an import that `start` said yes to, a batch at a time.
     Each batch is persisted with the inventory's own atomic replace, so a
     failure late in a long import leaves the items already written intact
-    rather than rolling the lot back."""
+    rather than rolling the lot back. The rows it did not get to have failed,
+    and say why: an import that stopped is not a complete one."""
     todo = [r for r in job["results"] if r["action"] in ("create", "update")]
     job["counts"]["skipped"] = sum(1 for r in job["results"] if r["action"] == "skip")
     for r in job["results"]:
@@ -935,23 +1022,25 @@ def run_job(job: dict) -> None:
             for e in r["errors"]:
                 job["failures"].append({"row": r["row"], "id": r["id"], "name": r["name"],
                                         "field": e["field"], "message": e["message"]})
+    why = ""
     try:
         # the request that started this is over, so it says for itself that it
         # is writing: a restore between two batches would leave half of each
         with maintenance.writing():
             _write_rows(job, todo)
-        job["state"] = "done"
     except maintenance.Busy as exc:
-        job["state"] = "done"
-        job["failures"].append({"row": "", "id": "", "name": "", "field": "",
-                                "message": str(exc)})
-    except Exception as exc:      # pragma: no cover - defensive
-        job["state"] = "done"
-        job["failures"].append({"row": "", "id": "", "name": "", "field": "",
-                                "message": f"import stopped: {exc.__class__.__name__}"})
-    finally:
-        job["finished"] = int(time.time())
-        record_history(job)
+        why = str(exc)
+    except Exception as exc:
+        why = f"import stopped: {exc.__class__.__name__}"
+    for r in todo[job["done"]:]:
+        job["counts"]["failed"] += 1
+        job["failures"].append({"row": r["row"], "id": r["id"], "name": r["name"],
+                                "field": "", "message": why})
+    job["results"] = []
+    job["created"] = time.time()                  # the half hour begins again
+    job["finished"] = int(job["created"])
+    job["state"] = "done"
+    record_history(job)
 
 
 # ---------------- history ----------------
@@ -990,7 +1079,7 @@ def record_history(job: dict) -> None:
         conn.execute(
             "INSERT INTO rental_imports (ts, user_email, filename, total, created, updated, "
             "skipped, failed, failures) VALUES (?,?,?,?,?,?,?,?,?)",
-            (int(time.time()), job["by"][:200], job["filename"][:200], len(job["results"]),
+            (int(time.time()), job["by"][:200], job["filename"][:200], job["rows"],
              counts["created"], counts["updated"], counts["skipped"], counts["failed"],
              failures))
         conn.execute(

@@ -2994,7 +2994,11 @@
         function pollJob() {
           api("/api/admin/rentals/import/status?token=" + encodeURIComponent(bulk.token))
             .then(function (r2) {
-              if (!r2.ok) { clearInterval(bulk.poll); bulk.poll = 0; bulk.busy = false; return; }
+              if (!r2.ok) {
+                clearInterval(bulk.poll); bulk.poll = 0; bulk.busy = false;
+                stage("bulk-progress-stage", false);
+                return apiErr(r2);
+              }
               var j = r2.data.job || {};
               var total = j.total || 0;
               var done = j.done || 0;
@@ -3027,8 +3031,9 @@
           stage("bulk-result-stage", true);
           bulkStep(5);
           loadHistory();
-          toast("Bulk import complete — " + (c.created || 0) + " created, " +
-                (c.updated || 0) + " updated.");
+          toast((c.failed ? "Bulk import finished with errors — " : "Bulk import complete — ") +
+                (c.created || 0) + " created, " + (c.updated || 0) + " updated" +
+                (c.failed ? ", " + c.failed + " failed." : "."), !!c.failed);
           document.getElementById("bulk-result-stage").scrollIntoView({ behavior: "smooth", block: "start" });
         }
       });

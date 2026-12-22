@@ -1153,6 +1153,11 @@ documentation). Non-negotiable rules from it:
   six customer templates are edited in the admin Email screen. Sending is a
   durable outbox: the request only enqueues (unique per reference+kind), and a
   startup worker drains it with backoff — never a post-response thread.
+- **A picture's size is read before it is decoded** (`media._open_image`):
+  a photograph of 48 megapixels took 370 MB of the 512 there are. The limit
+  depends on the kind (`MOST_PIXELS`), an ordinary JPEG above it is decoded at
+  half its size or less, and `_encode` makes no copy. Pillow calls many phones'
+  JPEGs `MPO`, so ask `_sniff` what a file is and not `im.format`.
 - **A picture in the Media library knows where it hangs.**
   `media.library_usage()` finds a file by looking for its own `/media/<name>`
   address inside the stores that can hold one — `collection_items`, `designs`,
@@ -1238,7 +1243,20 @@ documentation). Non-negotiable rules from it:
   once more) ended a server of 512 MB at the seventh check. It is read from
   the temporary file the upload is in, a piece at a time. Each person has one
   check waiting, the newest, and all of them together `MAX_STAGED`; an import
-  that has begun (`start`) is never let go. Items are matched on
+  that has begun (`start`) is never let go, and once it is over only its result
+  stays. **The check runs on a worker thread** (`check`), so the website answers
+  meanwhile: one at a time (`maintenance.one_check`, 409 for the second) and
+  not beside a backup, because either may need most of the memory. The
+  uploaded files stay open until the thread is done, also when the browser is
+  gone, and the thread itself holds `maintenance.writing()` while it stores
+  pictures. After `CHECK_MAX_S` no further picture is begun, so there is an
+  answer before the proxy gives up. **A file says nothing about the memory it
+  takes**: 25 KB of empty styles took 1.5 GB in openpyxl, and 5 KB that say
+  they are a million rows took 17 minutes. So a workbook is judged by its tags
+  before it is opened (`_too_much`), read `MAX_COLUMNS` wide whatever it says
+  of itself, and a CSV is read as a stream. The limits are measured; measure
+  again when openpyxl changes. An import that stops half way counts the rows it
+  did not write as failed and says why. Items are matched on
   `id` — the permanent identifier, never the name — and the default is
   **skip**, so a re-import cannot overwrite. An update applies only the cells
   that were filled in; a blank cell leaves the value alone and `[clear]` is
@@ -1307,7 +1325,8 @@ documentation). Non-negotiable rules from it:
     judgement stops after `MAX_WORK_S` of processor time, and making a backup
     allows itself half, so what was made slowly can still be restored.
     One backup is made, checked or restored at a time (`maintenance.one_backup`,
-    409 for the second); only a restore keeps others from saving. An upload over
+    409 for the second), and it waits up to `WAIT_S` for a rental import that is
+    being checked; only a restore keeps others from saving. An upload over
     8 MB is let in only for somebody who may do what that address does
     (`LARGE_UPLOAD_PATHS`, `admin_api.may_send`), and its form is read by
     `_uploaded`, never declared as `File(...)`, which takes it all in first.

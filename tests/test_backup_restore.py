@@ -292,7 +292,7 @@ def test_a_malformed_backup_is_refused_and_leaves_everything_as_it_was(stores, d
 def on_disk(root) -> dict:
     return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
             if p.is_file() and not p.name.startswith(("admin.db", "analytics.db", "restore-lock.db",
-                                                          "backup-lock.db"))}
+                                                          "backup-lock.db", "import-lock.db"))}
 
 
 @pytest.mark.parametrize("members", [

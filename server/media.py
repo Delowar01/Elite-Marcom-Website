@@ -46,27 +46,47 @@ def _sniff(data: bytes) -> str | None:
     return None
 
 
-def _open_image(data: bytes):
+#: How many pixels may be decoded. Pillow keeps 4 bytes of each, and the rest is
+#: what was measured on top: a PNG with transparency takes 10, a progressive JPEG
+#: as many, a WebP 19. An ordinary JPEG can be decoded at half its size, which a
+#: phone's 48 megapixels are: they were 370 MB of the 512 this process may have.
+MOST_PIXELS = {"png": 25_000_000, "jpeg": 25_000_000, "webp": 12_500_000}
+MOST_PIXELS_JPEG = 60_000_000
+
+
+def _open_image(data: bytes, max_dim: int = LIBRARY_MAX_DIM):
+    """The picture, large enough for `max_dim`. Its size is known before it is decoded."""
     from PIL import Image
 
     if len(data) > LIBRARY_MAX_BYTES:
         raise MediaError("Images must be 15 MB or smaller.")
-    if _sniff(data) is None:
+    kind = _sniff(data)
+    if kind is None:
         raise MediaError("Please upload a PNG, JPEG or WebP image.")
     try:
         im = Image.open(io.BytesIO(data))
+        width, height = im.size
+        pixels = width * height
+        if pixels > MOST_PIXELS[kind]:
+            if kind != "jpeg" or im.info.get("progressive") or pixels > MOST_PIXELS_JPEG:
+                raise MediaError(f"That picture has too many pixels ({width} × {height}). Please "
+                                 "save it smaller, or as an ordinary JPEG of up to 60 megapixels.")
+            smaller = max_dim / max(width, height)
+            im.draft(None, (int(width * smaller), int(height * smaller)))
         im.load()
+    except MediaError:
+        raise
     except Exception:
         raise MediaError("That file is not a valid image.")
-    if im.width < 8 or im.height < 8 or im.width * im.height > 60_000_000:
+    if width < 8 or height < 8:
         raise MediaError("Image dimensions are out of range.")
     return im
 
 
 def _encode(im, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
-    """Re-encode (strips EXIF/metadata) with an optional size cap."""
+    """Re-encode (strips EXIF/metadata) with an optional size cap. `im` itself
+    is made smaller: a copy of it would be as large again."""
     if max(im.width, im.height) > max_dim:
-        im = im.copy()
         im.thumbnail((max_dim, max_dim))
     buf = io.BytesIO()
     if fmt == "webp":
@@ -444,7 +464,7 @@ def replace_site_asset(rel_path: str, data: bytes, by: str) -> dict:
     elif ext == ".glb":
         raise MediaError("Replace the 3D model from the Website & Brand → 3D hero section.")
     else:
-        im = _open_image(data)
+        im = _open_image(data, 4096)
         fmt = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg"}.get(ext.lstrip("."), "webp")
         out = _encode(im, fmt, max_dim=4096)
     target = OVERRIDES_DIR / rel
