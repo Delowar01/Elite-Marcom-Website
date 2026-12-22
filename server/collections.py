@@ -35,6 +35,8 @@ import re
 import time
 from html.parser import HTMLParser
 
+from .security import json_loads
+
 MAX_ITEMS = 60          # a page section, not a database
 MAX_FIELD = 4000
 
@@ -1251,7 +1253,7 @@ def restored_row(row: dict) -> tuple | None:
     if name not in SCHEMAS or not isinstance(item_id, str) or not _ITEM_ID_RE.fullmatch(item_id):
         return None
     try:
-        values = _clean_values(name, json.loads(row.get("data") or "{}"), stored=True)
+        values = _clean_values(name, json_loads(row.get("data") or "{}"), stored=True)
     except (CollectionError, TypeError, ValueError, RecursionError):
         return None
     return (name, item_id, int(row.get("position") or 0), 1 if row.get("hidden") else 0,

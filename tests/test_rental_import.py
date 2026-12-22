@@ -713,17 +713,22 @@ def test_the_same_import_cannot_be_run_twice_by_a_double_click():
 
 # ---------------- permissions and CSRF ----------------
 
-def test_every_import_endpoint_needs_the_rentals_permission():
+def test_every_import_endpoint_needs_the_rentals_permission(monkeypatch):
     """Checked on the server, not merely hidden in the panel."""
     import server.admin_api as api_mod
 
-    paths = [r.path for r in api_mod.router.routes
-             if getattr(r, "path", "").startswith("/api/admin/rentals/import")]
-    assert len(paths) >= 5
-    src = open(api_mod.__file__).read()
-    section = src[src.index("# ---------------- rental bulk import"):
-                  src.index("# ---------------- site insights")]
-    assert section.count('require_perm(request, "rentals.manage")') == len(paths)
+    routes = [(method, r.path) for r in api_mod.router.routes
+              if getattr(r, "path", "").startswith("/api/admin/rentals/import")
+              for method in r.methods]
+    assert len(routes) >= 5
+    monkeypatch.setitem(aa.ROLES, "owner", set(aa.PERMISSIONS) - {"rentals.manage"})
+    files = {"file": ("items.csv", sheet_csv([base_row(id="rent-nope")]), "text/csv")}
+    for method, path in routes:
+        sent = ({"files": files} if path.endswith("/validate") else {"json": {"token": "x"}}
+                ) if method == "POST" else {"params": {"token": "x"}}
+        r = client.request(method, path, headers=csrf(), **sent)
+        assert (r.status_code, r.json()["detail"]) == (
+            403, "You do not have permission for this action."), path
 
 
 def test_a_signed_out_visitor_cannot_import_anything():

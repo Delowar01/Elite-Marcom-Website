@@ -241,12 +241,19 @@
         "things stand; sending the same files once more is safe.", true);
     });
   }
-  /* A backup from before some part of the panel says nothing about it, and a
-     restore leaves that part as it is. Said before and after. */
-  function leftAlone(d) {
-    return (d.leftAlone || []).length ? " The backup says nothing about: " +
-      d.leftAlone.join(", ") + ". They stay as they are." : "";
+  /* What a backup does not have: a part of the panel that came later, which a
+     restore leaves as it is, and what an older version had no room for. Said
+     before and after. */
+  function notInIt(d) {
+    var out = d.leftOut || {}, had = [];
+    if (out.photographs) had.push("the photographs of " + out.photographs + (out.photographs === 1 ? " catalogue" : " catalogues"));
+    if (out.documents) had.push(out.documents + (out.documents === 1 ? " PDF" : " PDFs"));
+    return ((d.leftAlone || []).length ? " The backup says nothing about: " + d.leftAlone.join(", ") +
+        ". They stay as they are." : "") +
+      (had.length ? " The older version that made it left out " + had.join(" and ") +
+        " of shared catalogues. Any that are on this server stay." : "");
   }
+  var restored = "";                          // shown once, on the screen a restore redraws
 
   function backupRow(b) {
     var n = b.parts.length;
@@ -5469,10 +5476,11 @@
           '<form class="admin-form" id="restore-form">' +
           '<div><label for="rs-file">Backup files (.zip) — choose every file of the backup</label><input type="file" id="rs-file" accept=".zip" multiple required></div>' +
           '<div><label for="rs-confirm">Type RESTORE to confirm</label><input id="rs-confirm" placeholder="RESTORE" maxlength="10"></div>' +
-          '<div class="full" id="rs-preview" aria-live="polite"></div>' +
+          '<div class="full" id="rs-preview" aria-live="polite">' +
+          (restored ? '<p class="admin-inline-note">' + esc(restored) + "</p>" : "") + "</div>" +
           '<div class="full admin-actions"><button class="btn btn--ghost btn--small" type="button" id="rs-check">Check file</button>' +
           '<button class="btn btn--ghost btn--small" type="submit">Restore</button>' +
-          '<span class="admin-inline-note">Restoring replaces current content, design and settings. A part of the panel that is newer than the backup stays as it is. Admin accounts and customer requests are untouched.</span></div></form></div>' +
+          '<span class="admin-inline-note">Restoring replaces current content, design and settings. Check file says which parts the backup does not have; those stay as they are. Admin accounts and customer requests are untouched.</span></div></form></div>' +
 
           '<div class="admin-panel"><h2>Scheduled publishing</h2>' +
           '<p class="admin-inline-note" style="margin-bottom:12px;">' +
@@ -5517,6 +5525,7 @@
           '<div class="full admin-actions"><button class="btn btn--primary btn--small" type="submit">Save languages</button>' +
           '<span class="admin-inline-note">Press Publish afterwards for the change to reach the live site.</span></div></form></div>';
 
+        restored = "";
         document.getElementById("bk-make").addEventListener("click", function () {
           var btn = this;
           btn.disabled = true;
@@ -5546,7 +5555,7 @@
                 (m.parts > 1 ? "File " + esc(m.part) + " of " + esc(m.parts) + " of the backup" : "Backup") +
                 " from <b>" + esc(m.createdAtHuman) + "</b> — " + esc(c.content) + " content entries, " +
                 esc(c.designs) + " design records, " + esc(c.rentals) + " rental items, " +
-                esc(c.media) + " media files." + esc(leftAlone(r2.data)) + "</p>");
+                esc(c.media) + " media files." + esc(notInIt(r2.data)) + "</p>");
               return true;
             });
           });
@@ -5572,8 +5581,9 @@
                 return true;
               }
               var refused = r2.data.refused || 0;
-              toast("Backup restored — review the pages, then publish." + (refused
-                ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " left out: not something the panel could have saved." : "") + leftAlone(r2.data));
+              toast("Backup restored — review the pages, then publish.");
+              restored = "Backup from " + (r2.data.manifest.createdAtHuman || "another day") + " restored. Review the pages, then publish." + (refused
+                ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " left out: not something the panel could have saved." : "") + notInIt(r2.data);
               views.operations();
               return false;
             });

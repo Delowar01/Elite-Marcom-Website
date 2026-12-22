@@ -335,6 +335,7 @@ def test_small_files_that_unpack_to_a_lot_share_one_allowance(stores, monkeypatc
     that would hold every save up for as long."""
     blown_up = many(zlib.compress(b"BT (Bottle) Tj ET " * 10_000))
     assert backup.restore(blown_up, "test")["refused"] == 0
+    backup.restore(archive(catalogueShares=[]), "test")              # or they are here already
     monkeypatch.setattr(backup, "MAX_DOCUMENT_TEXT", 500_000)        # two and a half of them
     info = backup.restore(blown_up, "test")
     assert info["refused"] == 6 and len(documents_with_a_link()) == 2 and len(cs.listing()) == 5

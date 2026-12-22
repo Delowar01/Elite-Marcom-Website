@@ -88,6 +88,11 @@ def clean_text(raw, limit: int = 1200) -> str:
 # DTO, before a single page is drawn. The guard then has nothing to find —
 # and if it ever does, generation still fails.
 
+# In the patterns below a gap is never two `\s*` side by side with something
+# optional between them. A long run of spaces can be divided between two of
+# those in as many ways as it is long, all of them are tried, and nothing else
+# on the website runs while a pattern does.
+
 #: The labels a price statement wears. Each is an indicator on its own:
 #: "RRP available on request" carries no figure and is still a price
 #: statement.
@@ -95,7 +100,7 @@ _LABELS = r"""(?:
       r\.?\s?r\.?\s?p\.?\b
     | recommended\s+retail\s+price
     | (?:retail|list|unit|selling|resell(?:er)?|whole\s?sale|trade|net|special)
-      \s*-?\s*price
+      \s*(?:-\s*)?price
     | price\s+list
 )"""
 
@@ -111,10 +116,10 @@ _VAT = r"(?:(?:ex(?:cl(?:uding|usive)?)?|incl?(?:uding|usive)?)\.?\s*(?:of\s+)?v
 #: price-conscious design is a design. It counts only where it is actually
 #: introducing a figure: a colon, a spaced dash, a currency or a number.
 _BARE_PRICE = (r"(?:\bprice\b\s*(?::|\s[-–—]\s)"
-               r"|\bprice\b\s*:?\s*(?:" + _CCY + r"|\d))")
+               r"|\bprice\b\s*(?::\s*)?(?:" + _CCY + r"|\d))")
 
 #: A currency with a figure, in either order.
-_CCY_AMOUNT = r"(?:\b" + _CCY + r"\s*\.?\s*\d|\d\s*" + _CCY + r"\b)"
+_CCY_AMOUNT = r"(?:\b" + _CCY + r"\s*(?:\.\s*)?\d|\d\s*" + _CCY + r"\b)"
 
 #: Any of these makes the text it sits in a price statement.
 _INDICATOR = re.compile(
@@ -1956,9 +1961,10 @@ PRICE_WORDS = ("sar", "aed", "usd", "list price", "retail price", "unit price",
                "price:", "price :")
 
 
-def assert_price_free(pdf: bytes, room: int | None = None) -> int:
+def assert_price_free(pdf, room: int | None = None) -> int:
     """Second line of defence: raise if a currency or a price label reached
-    the finished document. Returns what is left of `room`.
+    the finished document. Returns what is left of `room`. The document can be
+    a file mapped from the disk: no more of it than `room` is taken at once.
 
     reportlab writes page text as a compressed stream, so this reads the drawn
     strings back out rather than scanning raw bytes — a raw scan would pass
@@ -1979,14 +1985,14 @@ def assert_price_free(pdf: bytes, room: int | None = None) -> int:
     return left
 
 
-def _between(data: bytes, opening, closing):
-    """(where it opens, what is inside) for every opening and the closing that
-    follows it. One pass, whatever the bytes are: a document can come out of
-    an uploaded backup, and `opening(.*?)closing` would read it to its end
-    again for every opening that is never closed."""
+def _between(data, opening, closing):
+    """(where the opening is, where it ends, where the closing is) for every
+    opening and the closing that follows it. One pass, whatever the bytes are:
+    a document can come out of an uploaded backup, and `opening(.*?)closing`
+    would read it to its end again for every opening that is never closed."""
     at = 0
     while (first := opening.search(data, at)) and (last := closing.search(data, first.end())):
-        yield first.start(), data[first.end():last.start()]
+        yield first.start(), first.end(), last.start()
         at = last.end()
 
 
@@ -2080,11 +2086,11 @@ def _strings(block: bytes):
             opened = mark.end()
 
 
-def extract_text(pdf: bytes) -> str:
+def extract_text(pdf) -> str:
     return _drawn_text(pdf, MAX_TEXT_BYTES)[0]
 
 
-def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
+def _drawn_text(pdf, room: int) -> tuple[str, int]:
     """The text actually drawn on the pages — and **only** that.
 
     This is what `assert_price_free` reads, so what it counts as text decides
@@ -2110,8 +2116,8 @@ def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
     letters that turn up by chance in it read as drawn text, which is the
     very failure this function was rewritten to stop.
     """
-    out: list[str] = []
-    for start, data in _between(pdf, *_STREAM):
+    out = bytearray()                         # an object for every string is fifty bytes each
+    for start, opened, closed in _between(pdf, *_STREAM):
         room -= 1000                          # one that says nothing takes time too
         if room < 0:
             raise CatalogueError("the document is too large to check")
@@ -2123,13 +2129,14 @@ def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
             head = head[cut:]
         if _NOT_TEXT.search(head):
             continue
-        if len(data) > room:
+        if closed - opened > room:
             raise CatalogueError("the document is too large to check")
-        chunk = _decode_stream(data, room)
+        chunk = _decode_stream(pdf[opened:closed], room)
         # never below nothing: the unpacking takes that for "no limit"
-        room -= max(len(chunk), len(data))
-        for _, block in _between(chunk, *_TEXT_BLOCK):
-            for piece in _strings(block):
-                body = piece.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\")
-                out.append(body.decode("latin-1", errors="replace"))
-    return " ".join(out), room
+        room -= max(len(chunk), closed - opened)
+        for _, opened, closed in _between(chunk, *_TEXT_BLOCK):
+            for piece in _strings(chunk[opened:closed]):
+                out += piece.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\")
+                out += b" "
+    del out[-1:]
+    return out.decode("latin-1"), room

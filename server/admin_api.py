@@ -12,6 +12,7 @@ import io
 import re
 import sqlite3
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -20,6 +21,8 @@ from fastapi import (APIRouter, File, Form, Header, HTTPException, Query, Reques
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile as StarletteUpload
+from starlette.requests import ClientDisconnect
 
 from . import adminauth as aa
 from . import blocks, config, maintenance, security
@@ -66,6 +69,37 @@ def require_perm(request: Request, perm: str) -> sqlite3.Row:
 def require_csrf(request: Request, session: sqlite3.Row, x_csrf: str | None) -> None:
     if not x_csrf or x_csrf != session["csrf"]:
         raise HTTPException(status_code=403, detail="Invalid session token — reload the page.")
+
+
+def may_send(request: Request, perm: str) -> bool:
+    """Whether a large upload may come in at all, before any of it does."""
+    session = current_session(request)
+    return (session is not None and aa.has_perm(session["role"], perm)
+            and request.headers.get("x-csrf") == session["csrf"])
+
+
+@asynccontextmanager
+async def _uploaded(request: Request, perm: str, x_csrf: str | None, files: int = 1):
+    """(who sent it, the form) of an upload that may be a hundred megabytes.
+
+    Read here and not declared as `File(...)`: that takes the whole form in
+    before anybody can ask who is sending it. The files in it go to the disk;
+    the fields beside them stay in memory, and are a few short words.
+    """
+    session = require_perm(request, perm)
+    require_csrf(request, session, x_csrf)
+    try:
+        form = await request.form(max_files=files, max_fields=8, max_part_size=1024)
+    except (HTTPException, ClientDisconnect):
+        raise
+    except Exception:                         # not a form, or nowhere to put it
+        raise HTTPException(status_code=400, detail="That upload could not be read. Please try again.")
+    try:
+        if not isinstance(form.get("file"), StarletteUpload):
+            raise HTTPException(status_code=400, detail="Choose a file first.")
+        yield session, form
+    finally:
+        await form.close()
 
 
 def _clean(value: str, max_len: int, min_len: int, field: str) -> str:
@@ -2505,24 +2539,24 @@ async def admin_rental_template(request: Request, format: str = "xlsx"):
 
 
 @router.post("/api/admin/rentals/import/validate")
-async def admin_rental_import_validate(
-        request: Request, file: UploadFile = File(...),
-        images: UploadFile | None = File(default=None),
-        onDuplicate: str = Form(default="skip"),
-        imageMode: str = Form(default="append"),
-        createCategories: str = Form(default="no"),
-        x_csrf: str | None = Header(default=None)):
+async def admin_rental_import_validate(request: Request,
+                                       x_csrf: str | None = Header(default=None)):
     """Parse, validate and resolve every picture — and create nothing. The
     admin gets a preview and a token; the token is what the import runs on."""
-    session = require_perm(request, "rentals.manage")
-    require_csrf(request, session, x_csrf)
+    async with _uploaded(request, "rentals.manage", x_csrf, files=2) as (session, form):
+        images = form.get("images")
+        return await _rental_import(request, session, form["file"],
+                                    images if isinstance(images, StarletteUpload) else None, {
+            "onDuplicate": "update" if form.get("onDuplicate") == "update" else "skip",
+            "imageMode": "replace" if form.get("imageMode") == "replace" else "append",
+            "createCategories": str(form.get("createCategories")).lower() in ("yes", "true", "1", "on"),
+        })
+
+
+async def _rental_import(request: Request, session, file: StarletteUpload,
+                         images: StarletteUpload | None, options: dict) -> dict:
     from . import content, rental_import as ri
 
-    options = {
-        "onDuplicate": "update" if onDuplicate == "update" else "skip",
-        "imageMode": "replace" if imageMode == "replace" else "append",
-        "createCategories": str(createCategories).lower() in ("yes", "true", "1", "on"),
-    }
     sheet = await file.read()
     zip_images = None
     try:
@@ -2877,21 +2911,18 @@ async def admin_backup_part(request: Request, name: str, part: int):
 
 
 @router.post("/api/admin/backup/restore")
-async def admin_backup_restore(request: Request, file: UploadFile = File(...),
-                               confirm: str = Form(default=""),
-                               x_csrf: str | None = Header(default=None)):
-    session = require_perm(request, "settings.manage")
-    require_csrf(request, session, x_csrf)
+async def admin_backup_restore(request: Request, x_csrf: str | None = Header(default=None)):
     from . import backup
 
-    if confirm != "RESTORE":
-        raise HTTPException(status_code=400,
-                            detail='Type RESTORE to confirm — this replaces the current content.')
     try:
-        # on a worker thread: unpacking a media library takes seconds, and the
-        # website goes on answering meanwhile. The file itself and not its
-        # bytes: the upload is on the disk by now, and can be eighty megabytes
-        info = await run_in_threadpool(backup.restore, file.file, session["email"])
+        async with _uploaded(request, "settings.manage", x_csrf) as (session, form):
+            if form.get("confirm") != "RESTORE":
+                raise HTTPException(status_code=400, detail=(
+                    "Type RESTORE to confirm — this replaces the current content."))
+            # on a worker thread: unpacking a media library takes seconds, and the
+            # website goes on answering meanwhile. The file itself and not its
+            # bytes: the upload is on the disk by now, and can be eighty megabytes
+            info = await run_in_threadpool(backup.restore, form["file"].file, session["email"])
     except backup.BackupError as exc:
         aa.audit(session, "backup.restore_refused", "operations",
                  {"reason": str(exc)}, _ip_hash(request))
@@ -2907,16 +2938,14 @@ async def admin_backup_restore(request: Request, file: UploadFile = File(...),
 
 
 @router.post("/api/admin/backup/inspect")
-async def admin_backup_inspect(request: Request, file: UploadFile = File(...),
-                               x_csrf: str | None = Header(default=None)):
-    session = require_perm(request, "settings.manage")
-    require_csrf(request, session, x_csrf)
+async def admin_backup_inspect(request: Request, x_csrf: str | None = Header(default=None)):
     from . import backup
 
     try:
-        return await run_in_threadpool(backup.inspect, file.file)
+        async with _uploaded(request, "settings.manage", x_csrf) as (_, form):
+            return await run_in_threadpool(backup.inspect, form["file"].file)
     except backup.BackupError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise _backup_error(exc)
 
 
 class ScheduleBody(BaseModel):

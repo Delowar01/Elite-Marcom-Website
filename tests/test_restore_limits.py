@@ -20,7 +20,7 @@ import pytest
 from starlette.datastructures import UploadFile
 
 from server import backup, catalogue_share as cs, config, media
-from server.security import json_structure
+from server.security import MAX_STRUCTURE, json_structure
 
 from tests.backup_helpers import WEBP, library_name, photo, put_shares
 from tests.test_backup_restore import (NOTHING, archive, content_rows, seed_content,  # noqa: F401
@@ -118,7 +118,7 @@ def test_the_longest_real_catalogue_is_well_inside_the_limits():
     text = json.dumps({"title": "x", "products": [product] * catalogue.MAX_ITEMS}, ensure_ascii=False)
     row = json.dumps(share_row(snapshot=text), ensure_ascii=False)
     assert 2 * len(row) < backup.MAX_ROW
-    assert 4 * json_structure(text) < min(cs.MAX_STRUCTURE, backup.MAX_ROW_STRUCTURE)
+    assert 4 * json_structure(text) < MAX_STRUCTURE
 
 
 def test_a_list_of_names_as_long_as_the_file_is_not_read(stores):
@@ -290,6 +290,19 @@ def test_a_file_is_not_kept_on_a_disk_it_would_fill(stores, monkeypatch):
     assert waiting() == ["1.zip"], "what is there already stays"
     disk(monkeypatch, free=50 * GB)
     assert backup.restore(blobs[1], "test")["refused"] == 0
+
+
+def test_no_room_for_another_backup_does_not_cost_the_one_that_waits(stores, monkeypatch):
+    first, other = two_files()[0], archive(manifest={"version": 2, "set": "cd" * 8, "part": 1, "parts": 2})
+    backup.restore(first, "test")
+    disk(monkeypatch, free=GB)
+    with pytest.raises(backup.BackupNotNow, match="not enough room"):
+        backup.restore(other, "test")
+    assert waiting() == ["1.zip"] and backup._held("ab" * 8, 1).is_file()
+    # what the waiting one takes is room as well, because it goes
+    disk(monkeypatch, free=backup._keep_free(96 * GB) + 2 * len(other) + 10 - len(first))
+    assert backup.restore(other, "test")["waiting"]
+    assert waiting() == ["1.zip"] and backup._held("cd" * 8, 1).is_file()
 
 
 def test_a_backup_that_only_lacks_room_can_be_finished_later(stores, monkeypatch):

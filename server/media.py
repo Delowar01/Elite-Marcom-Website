@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import time
 from pathlib import Path
@@ -78,8 +79,13 @@ def _encode(im, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
     return buf.getvalue()
 
 
-_SVG_BLOCK = re.compile(rb"<script|javascript:|on[a-z]+\s*=|<foreignObject|data:text/html",
-                        re.IGNORECASE)
+#: the third is an "on" with more letters after it, up to an equals sign. It is
+#: looked for once in every run of letters and not from each "on" there is: two
+#: megabytes of "onononon" would be read a million times over, and nothing else
+#: on the website runs while a pattern does
+_SVG_BLOCK = re.compile(rb"<script|javascript:"
+                        rb"|(?<![a-z])(?:(?!on[a-z])[a-z])*on[a-z]+\s*="
+                        rb"|<foreignObject|data:text/html", re.IGNORECASE)
 
 
 def check_svg(data: bytes) -> None:
@@ -190,6 +196,20 @@ def _media_refs(blob: str) -> set[str]:
     return set(_MEDIA_REF_RE.findall(blob or ""))
 
 
+def shown(conn) -> set[str]:
+    """Every library file that anything stored names."""
+    from . import content as ct
+
+    found: set[str] = set()
+    for table, column in (("collection_items", "data"), ("designs", "doc"), ("content", "value"),
+                          ("job_posts", "data"), ("settings", "value")):
+        for row in conn.execute(f"SELECT {column} FROM {table} WHERE {column} LIKE '%/media/%'"):
+            found |= _media_refs(row[0])
+    for item in ct.rentals_load()[0]:
+        found |= _media_refs(json.dumps(item))
+    return found
+
+
 def _public_href(page: str) -> str:
     from . import collections as co
     from . import content as ct
@@ -217,8 +237,6 @@ def library_usage() -> dict[str, list[dict]]:
     `href` is the live page, for "show me where this appears", and
     `adminHref` is the screen that owns it, for "let me change it".
     """
-    import json as _json
-
     from . import adminauth as aa
     from . import collections as co
     from . import content as ct
@@ -255,7 +273,7 @@ def library_usage() -> dict[str, list[dict]]:
     except Exception:
         products = []
     for item in products:
-        add(_media_refs(_json.dumps(item)), "rental",
+        add(_media_refs(json.dumps(item)), "rental",
             f"Rental item — {item.get('name') or item.get('id')}", "#rentals")
     return out
 

@@ -15,6 +15,8 @@ import re
 import time
 from html.parser import HTMLParser
 
+from .security import json_loads
+
 # ---------------- schema & validation ----------------
 
 BREAKPOINTS = ("base", "tablet", "mobile")  # base = desktop / all
@@ -154,7 +156,7 @@ def restored_doc(page: str, raw: str) -> str | None:
     section came from may be one this same backup is about to bring back.
     """
     try:
-        return json.dumps(validate_doc(json.loads(raw), global_scope=page == "_global",
+        return json.dumps(validate_doc(json_loads(raw), global_scope=page == "_global",
                                        pages_known=False), ensure_ascii=False)
     except (DesignError, AttributeError, TypeError, ValueError, RecursionError):
         return None

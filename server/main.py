@@ -39,17 +39,17 @@ app.add_middleware(
 )
 
 MAX_BODY_BYTES = 8 * 1024 * 1024  # generous cap; CV endpoint enforces 5 MB on the file itself
-# The admin paths allowed past the general cap, and only for somebody who is
-# signed in: a multipart body is read before the route can ask who sent it.
-# A bulk rental import carries a spreadsheet plus an optional archive of
-# photographs, and a backup carries the media library — without its own
-# allowance a real one was answered with a 413 before the restore saw it. Each
-# enforces its own limits on what is inside (server/rental_import.py,
-# server/backup.py), behind its own permission, and is not held to be saving
-# while it arrives: the import says so once its files are here, the other two
-# change nothing or are the restore.
-LARGE_UPLOAD_PATHS = ("/api/admin/rentals/import/validate",
-                      "/api/admin/backup/inspect", "/api/admin/backup/restore")
+# The admin paths allowed past the general cap, and what somebody has to be
+# allowed to do before that much of anything is taken in from them. A bulk
+# rental import carries a spreadsheet plus an optional archive of photographs,
+# and a backup carries the media library — without its own allowance a real one
+# was answered with a 413 before the restore saw it. Each enforces its own
+# limits on what is inside (server/rental_import.py, server/backup.py), and is
+# not held to be saving while it arrives: the import says so once its files are
+# here, the other two change nothing or are the restore.
+LARGE_UPLOAD_PATHS = {"/api/admin/rentals/import/validate": "rentals.manage",
+                      "/api/admin/backup/inspect": "settings.manage",
+                      "/api/admin/backup/restore": "settings.manage"}
 MAX_LARGE_BODY_BYTES = 110 * 1024 * 1024
 
 
@@ -90,9 +90,12 @@ async def security_headers(request: Request, call_next):
         if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
             allowed = (request.url.path in LARGE_UPLOAD_PATHS
                        and int(length) <= MAX_LARGE_BODY_BYTES
-                       and admin_api.current_session(request) is not None)
+                       and admin_api.may_send(request, LARGE_UPLOAD_PATHS[request.url.path]))
             if not allowed:
-                return JSONResponse({"detail": "Request too large."}, status_code=413)
+                why = ("Request too large." if request.url.path not in LARGE_UPLOAD_PATHS else
+                       "That is too large to upload, or you are not signed in to do it any more. "
+                       "Reload the page and try again.")
+                return JSONResponse({"detail": why}, status_code=413)
     if (request.method not in ("GET", "HEAD", "OPTIONS")
             and request.url.path.startswith("/api/admin/")
             and request.url.path not in LARGE_UPLOAD_PATHS

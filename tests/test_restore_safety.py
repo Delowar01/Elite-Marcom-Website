@@ -272,17 +272,23 @@ def test_a_second_restore_waits_its_turn_or_is_told_to_come_back(stores, monkeyp
 
 
 def test_restores_that_arrive_together_leave_one_backup_and_not_a_mixture(stores):
-    """Each carries a row and a picture of its own; whichever is last has both."""
+    """Each carries a row and a picture of its own; whichever is last has both.
+    The others are told to come back, and do."""
     pictures = [photo(200_000) for _ in range(4)]
     name = "overrides/assets/shared.webp"
     blobs = [archive([(name, body)], content=[{**TEXT, "value": str(n)}])
              for n, body in enumerate(pictures)]
     backup.restore(blobs[0], "test")
-    errors = []
+    errors, told = [], []
 
     def go(blob):
         try:
-            backup.restore(blob, "test")
+            while True:
+                try:
+                    return backup.restore(blob, "test")
+                except backup.BackupBusy:
+                    told.append(1)
+                    time.sleep(0.02)
         except Exception as exc:                      # noqa: BLE001 - reported below
             errors.append(exc)
         finally:
@@ -293,7 +299,7 @@ def test_restores_that_arrive_together_leave_one_backup_and_not_a_mixture(stores
     threads = [threading.Thread(target=go, args=(b,)) for b in blobs * 2]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    assert errors == []
+    assert errors == [] and told
     winner = int(content_rows()[0])
     assert (media.OVERRIDES_DIR / "assets" / "shared.webp").read_bytes() == pictures[winner]
     assert not list(config.RUNTIME_DIR.glob(".restoring-*"))
@@ -403,6 +409,19 @@ def test_the_website_does_not_wait_while_files_are_moved_or_read(stores, monkeyp
     backup.restore(blob, "test")
     assert {name for name, _ in seen} == {"put", "_sync", "_loads"}
     assert [name for name, free in seen if not free] == []
+
+
+@pytest.mark.parametrize("key,over", [
+    ("media", {"bytes": 2 ** 70}), ("collections", {"position": -2 ** 70}),
+    ("jobPosts", {"sort_order": 2 ** 63}), ("content", {"value": "half a \ud83d character"}),
+    ("jasaniHidden", {"name": "\ud83d"}), ("customPages", {"title": "\ud83d"})])
+def test_a_value_the_database_cannot_hold_is_noticed_before_a_file_is_moved(stores, monkeypatch, key, over):
+    """The database would say so too, but the website has the new files by then."""
+    moved = []
+    monkeypatch.setattr(backup._Swap, "put", lambda self: moved.append(1))
+    with pytest.raises(backup.BackupError, match="Nothing was changed"):
+        backup.restore(archive([("media/" + library_name(WEBP), WEBP)], **{key: [{**GOOD[key], **over}]}), "test")
+    assert moved == [] and not list(config.RUNTIME_DIR.glob(".restoring-*"))
 
 
 CHAIRS = b"id,name,category\n" + b"".join(b"rent-c%d,Chair %d,Seating\n" % (n, n) for n in range(60))

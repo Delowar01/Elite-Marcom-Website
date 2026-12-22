@@ -15,6 +15,7 @@ import random
 import re
 import time
 import zipfile
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,7 +26,7 @@ from server import collections as co
 from server import config, content, jobs, media
 from server.main import app
 
-from tests.backup_helpers import GLB, PDF, WEBP, asset_name, library_name, photo, put_shares
+from tests.backup_helpers import GLB, PDF, PNG, WEBP, asset_name, library_name, photo, put_shares
 from tests.test_backup_restore import (SVG, TOKEN, archive, content_rows, seed_content,  # noqa: F401
                                        share_row, signed_in, snap, stores)
 
@@ -378,3 +379,19 @@ def test_the_panel_offers_every_file_and_takes_several(stores):
     js = (config.BASE_DIR / "server" / "adminui" / "assets" / "app.js").read_text(encoding="utf-8")
     assert re.search(r'id="rs-file"[^>]*\bmultiple\b', js)
     assert 'href="/api/admin/backup"' not in js
+
+
+def test_a_picture_uploaded_while_a_backup_starts_is_in_it_or_not_but_never_by_half(stores, monkeypatch):
+    """The database is read as it was at one moment. A picture listed there
+    has to be among the files, so they are looked for after that moment."""
+    real = backup._one_moment
+
+    @contextmanager
+    def and_an_upload_just_before():
+        media.ingest_library_image(PNG, "late.png", "", "test")
+        with real() as db:
+            yield db
+
+    monkeypatch.setattr(backup, "_one_moment", and_an_upload_just_before)
+    made = backup.create_set()
+    assert made["missing"] == 0 and made["counts"]["media"] == 1

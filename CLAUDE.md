@@ -1278,14 +1278,33 @@ documentation). Non-negotiable rules from it:
     go in pieces, and an upload is handed on as the open file: never
     `await file.read()` one. **Limits are for all the files of a backup
     together** (`_open_set`, `_hold`): 2 GB (`EM_BACKUP_MAX_MB`), 256 MB of
-    text, 50,000 files, 200,000 rows. One row may be `MAX_ROW` long with
-    `MAX_ROW_STRUCTURE` of it outside its strings, because it is the values and
-    not the bytes that take the memory. `_check_room` leaves a twentieth of the
+    text, 50,000 files, 200,000 rows (the setting moves only the first).
+    `_check_room` leaves a twentieth of the
     disk free, five GB at most, and asks before anything is written: when a
     backup is made, when a file of one is kept, and when a restore starts.
     `create_set` answers to the same limits. Measured under 512 MB and half a
-    CPU: 120 catalogues of 500 products, 124 MB of memory to make and 82 MB to
-    restore; a set of 1.6 GB, 128 MB; the worst file that could be made, 252 MB.
+    CPU: 240 MB of text, 141 MB of memory to make and 87 MB to restore, two
+    minutes and a minute and a half; a set of 1.5 GB, 129 MB and 96 MB; the
+    worst file anybody has made so far, 409 MB.
+  - **A few kilobytes can be made to take all of it**, so whatever is kept or
+    looked through has a limit of its own: a row (`MAX_ROW`), the name of a
+    list, what a file says about itself (`_manifest`, which keeps the fields we
+    read and no others), the lists of what each file holds (`MAX_INDEX`, all
+    files together), one text of a snapshot (`catalogue_share.MAX_TEXT`), a
+    document (`_at_hand` reads a large one from the disk). JSON is measured by
+    its values, which take the memory, and not by its length: read the JSON
+    inside a row with `security.json_loads`, never `json.loads`. A name may be
+    in a file once. **A pattern that reads supplier or uploaded text has
+    to take the time of its length and not the square of it**: `\s*-?\s*` over
+    a thousand spaces tries a million ways; write `\s*(?:-\s*)?`. The whole
+    judgement stops after `MAX_WORK_S` of processor time, and making a backup
+    allows itself half, so what was made slowly can still be restored.
+    One backup is made, checked or restored at a time (`maintenance.one_backup`,
+    409 for the second); only a restore keeps others from saving. An upload over
+    8 MB is let in only for somebody who may do what that address does
+    (`LARGE_UPLOAD_PATHS`, `admin_api.may_send`), and its form is read by
+    `_uploaded`, never declared as `File(...)`, which takes it all in first.
+    `tests/test_restore_hostile.py` has one of each.
   - **Nothing in it is trusted** — not a member name and not a row. `_load`
     checks the size, the expanded size, the checksums and the shape;
     `_plan_files` gives every member a place through `_under` (or refuses it)
@@ -1317,7 +1336,13 @@ documentation). Non-negotiable rules from it:
     `plan.counts`. Several files are judged together, so a list may be in any of
     them. When `customPages` is absent, the words and the design of the pages
     here stay with them, because a page without either is an empty page at a
-    live address. Settings go back one by one, by name, so `[]` clears none.
+    live address. Every backup lists the library and not everything that shows
+    a picture from it, so a picture that is still shown (`media.shown`) keeps
+    its entry. A share whose document the backup does not hold keeps the one
+    that is here, if it is the same number **and** link (`Returning._here`):
+    production's version left documents out of a backup that got too large, and
+    only said so in the manifest (`leftOut`, which the panel shows now).
+    Settings go back one by one, by name, so `[]` clears none.
     The three vacancies that shipped with the website are put in a **new**
     table only: an emptied list used to fill itself again, published.
     `tests/test_restore_preserves.py` has a case for every list and for every

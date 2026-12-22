@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import threading
@@ -36,6 +37,22 @@ def json_structure(text: str) -> int:
     the room its values take once it is read. In a few passes over the text and
     no parsing, so it can be asked first."""
     return len(re.sub(r'"[^"]*"?', "", text.replace("\\\\", "").replace('\\"', "")))
+
+
+#: what of a JSON text may be anything but text. A list of two million empty
+#: objects is eight MB to read and two hundred to hold; five hundred products
+#: with every field full come to about 150,000
+MAX_STRUCTURE = 1_000_000
+
+
+def json_loads(raw: str):
+    """`json.loads` for a text that came out of an uploaded file, where a row
+    can be one short string that is a million values once it is read too."""
+    if not isinstance(raw, str):
+        raise TypeError("not JSON text")
+    if json_structure(raw) > MAX_STRUCTURE:
+        raise ValueError("too many values")
+    return json.loads(raw)
 
 
 ALLOWED_FORMS = {

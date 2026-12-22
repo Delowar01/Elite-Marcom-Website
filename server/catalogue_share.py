@@ -47,7 +47,7 @@ import time
 
 from . import catalogue as cat
 from . import config, maintenance
-from .security import inside, json_structure
+from .security import inside, json_loads
 
 #: 16 bytes of `secrets` — 128 bits, URL-safe, 22 characters.
 TOKEN_BYTES = 16
@@ -375,7 +375,7 @@ def snapshot_product(dto: dict, images: list[str], options: dict) -> dict:
         out["stockText"] = cat.stock_sentence(dto.get("available"),
                                               cat._item_known(dto))[0]
         out.update(stock_presentation(out))
-    cats = [c for c in (dto.get("categories") or []) if c][:4]
+    cats = [c[:240] for c in (dto.get("categories") or []) if c][:4]      # as a name is
     if cats:
         out["cats"] = cats
     if images:
@@ -770,6 +770,13 @@ def _pictures_in(raw) -> set[str]:
         return set()
 
 
+#: the longest text a snapshot may hold, and what is written about a share. A
+#: description is cut at 1,200 characters and nothing else is as long; the
+#: rest is room for what an older version wrote. The page is made of them for
+#: whoever opens the link, so they are not as long as a file can make them
+MAX_TEXT = 10_000
+
+
 def _snapshot_ok(data) -> bool:
     """Is this the shape `snapshot_product` and `_insert` write?
 
@@ -777,8 +784,11 @@ def _snapshot_ok(data) -> bool:
     page and while the next backup is being made, and the row may have come
     out of an uploaded file.
     """
+    def said(v) -> bool:
+        return isinstance(v, str) and len(v) <= MAX_TEXT
+
     def text(v) -> bool:
-        return v is None or isinstance(v, str)
+        return v is None or said(v)
 
     def number(v) -> bool:
         # Python also reads NaN and Infinity out of JSON, and no browser does
@@ -791,11 +801,11 @@ def _snapshot_ok(data) -> bool:
         return isinstance(v, list) and len(v) <= most
 
     def texts(v) -> bool:
-        return v is None or (few(v) and all(isinstance(x, str) for x in v))
+        return v is None or (few(v) and all(map(said, v)))
 
     def spec(v) -> bool:
-        return (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)
-                and (isinstance(v[1], str) or (v[1] is not None and number(v[1]))))
+        return (isinstance(v, list) and len(v) == 2 and said(v[0])
+                and (said(v[1]) or (v[1] is not None and number(v[1]))))
 
     def product(p) -> bool:
         return (isinstance(p, dict)
@@ -831,9 +841,6 @@ def _public(data: dict) -> dict:
     return out
 
 
-#: what of a stored snapshot may be anything but text. Five hundred products
-#: with every field full come to about 150,000 characters
-MAX_STRUCTURE = 1_000_000
 
 
 def _loads(raw) -> tuple[dict | None, bool]:
@@ -843,9 +850,7 @@ def _loads(raw) -> tuple[dict | None, bool]:
     which nothing the panel writes can hold.
     """
     try:
-        if json_structure(raw or "") > MAX_STRUCTURE:
-            return None, False
-        data = json.loads(raw or "{}")
+        data = json_loads(raw or "{}")
         if not _snapshot_ok(data):
             return None, False
         public = _public(data)
@@ -857,6 +862,15 @@ def _loads(raw) -> tuple[dict | None, bool]:
     except (ShareError, TypeError, ValueError, RecursionError):
         return None, False
     return public, public == data
+
+
+def _kept(raw: str) -> tuple[str | None, bool]:
+    """A stored snapshot as it may be stored again, and whether that is all of
+    it; None when it is not one of ours."""
+    public, whole = _loads(raw)
+    if public is None or whole:
+        return (None if public is None else raw), whole
+    return json.dumps(public, ensure_ascii=False), False
 
 
 def _parse_snapshot(raw) -> dict:
@@ -1222,13 +1236,15 @@ class Returning:
     `documents` is what the backup holds. `owned` is the name each of them
     gets on this server, and `lapsed` the ones whose share ran out since the
     backup was made: nothing is wrong with those, and there is no reason to
-    put a copy of that catalogue back.
+    put a copy of that catalogue back. `staying` are documents that are here
+    already and that the backup does not have.
     """
 
     def __init__(self, documents=()) -> None:
         self.documents = documents
         self.owned: dict[str, str] = {}
         self.lapsed: set[str] = set()
+        self.staying: set[str] = set()
         self.refused = self.kept = 0
         self.now = int(time.time())
         self._taken: set = set()
@@ -1242,7 +1258,10 @@ class Returning:
         that cannot be read or that states a price. One that names a document
         which is not its own, or which the backup does not hold, keeps its page
         and loses its Download button: a document already on this server under
-        the same number may be somebody else's.
+        the same number may be somebody else's. Unless it is the same share,
+        number and link: a share never changes, so its document here is its
+        document. The version before this one left documents out of a backup
+        that got too large.
         """
         row = dict(r)
         for key in ("id", "products", "pdf_bytes", "created_at", "views"):
@@ -1252,18 +1271,17 @@ class Returning:
         for key in ("token_hash", "title", "market", "options", "snapshot",
                     "pdf_file", "created_by", "revoked_by"):
             row[key] = row.get(key) or ""
-            if not isinstance(row[key], str):
+            if not isinstance(row[key], str) or (key != "snapshot" and len(row[key]) > MAX_TEXT):
                 raise ValueError(key)
-        public, whole = _loads(row["snapshot"])
-        if (public is None or not 0 < row["id"] < 2 ** 53 or row["market"] not in config.JASANI_HOSTS
+        snapshot, whole = _kept(row["snapshot"])
+        if (snapshot is None or not 0 < row["id"] < 2 ** 53 or row["market"] not in config.JASANI_HOSTS
                 or not _HASH_RE.fullmatch(row["token_hash"])
                 or self._taken & {row["id"], row["token_hash"]}):
             self.refused += 1
             return None
         self._taken |= {row["id"], row["token_hash"]}
-        if not whole:
-            row["snapshot"] = json.dumps(public, ensure_ascii=False)
-            self.refused += 1
+        row["snapshot"] = snapshot
+        self.refused += not whole
         if row["pdf_file"]:
             name, row["pdf_file"] = row["pdf_file"], ""
             if (name == _numbered_name(row) and row["allow_pdf"] and row["snapshot"]
@@ -1275,9 +1293,25 @@ class Returning:
             else:
                 self.refused += 1
         if not row["pdf_file"]:
-            row["pdf_bytes"] = 0
+            here = self._here(row)
+            row["pdf_file"], row["pdf_bytes"] = (here.name, _size(here)) if here else ("", 0)
         self.kept += 1
         return row
+
+    def _here(self, row: dict):
+        """The document this very share has on this server, if it has one."""
+        from . import adminauth as aa
+
+        if not (row["allow_pdf"] and row["snapshot"] and is_live(row, self.now)):
+            return None
+        same = aa._connect().execute(
+            "SELECT * FROM catalogue_shares WHERE id=? AND token_hash=? AND pdf_file<>''",
+            (row["id"], row["token_hash"])).fetchone()
+        path = pdf_path(same) if same else None
+        if path is None or not path.is_file():
+            return None
+        self.staying.add(path.name)
+        return path
 
     def asset(self, a: dict) -> dict | None:
         if not (isinstance(a.get("url_key"), str) and _HASH_RE.fullmatch(a["url_key"])

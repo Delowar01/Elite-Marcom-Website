@@ -38,7 +38,10 @@ and on a disk it shares. So a backup is never in memory whole, on the way out
 or in: rows are read, judged and put aside on the disk one at a time
 (`_rows`, `_Stage`) and files in pieces, and how much there is in all the files
 of a backup together has a limit (`_open_set`), as has the room it may take
-(`_check_room`).
+(`_check_room`). There is one of them at a time (`maintenance.one_backup`),
+because each may use all of that. And because a few kilobytes can be made to
+take far more than their length, whatever is kept while the rest is read has
+a limit of its own.
 
 **A restore is not one atomic step**, and this is what it is instead. Files
 and database cannot be changed in the same instant. A restore runs alone
@@ -56,11 +59,13 @@ from __future__ import annotations
 import codecs
 import io
 import json
+import mmap
 import os
 import re
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import time
 import zipfile
 import zlib
@@ -69,7 +74,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config, maintenance
-from .security import inside, json_structure
+from .security import MAX_STRUCTURE, inside, json_loads, json_structure
 
 MB = 1024 * 1024
 BACKUP_VERSION = 1
@@ -101,27 +106,39 @@ MAX_SET_DATA_BYTES = 256 * MB
 MAX_SET_ROWS = 200_000
 MAX_MEMBERS = 50_000
 MAX_PARTS = 200
+#: the lists of what each file holds, which stay in memory while it is open.
+#: Our own come to 7 MB with as many files in them as there may be; a zip can
+#: carry a comment and a note of 65,000 characters with every one
+MAX_INDEX = 16 * MB
 
 # What may be in memory at one time.
 #: one row, in characters. The longest there is is a shared catalogue of five
-#: hundred products with every field full, about three million
+#: hundred products with every field full, about three million. Of that, what
+#: is not inside a string has a limit too: `MAX_STRUCTURE`
 MAX_ROW = 8 * 1024 * 1024
-#: of that, what is not inside a string: a list of two million empty objects is
-#: eight MB to read and two hundred to hold. A real row is nearly all text
-MAX_ROW_STRUCTURE = 1_000_000
+#: the name of a list, every one of which is remembered. Ours are 15 at most
+MAX_NAME = 60
+#: what a file says about itself, which is kept for each file of a backup.
+#: Ours is half a kilobyte
+MAX_MANIFEST = 16 * 1024
 #: one read. `zipfile` reads the list of what an archive holds in one go, and
 #: makes an object of every name, before anybody can count them
 MAX_READ = 8 * MB
-#: one document, which is searched for prices whole. The largest the panel
-#: makes, five hundred products with three pictures in high quality, is about
-#: ninety
+#: one document, which is searched for prices from end to end. The largest the
+#: panel makes, five hundred products with three pictures in high quality, is
+#: about ninety. One larger than `IN_MEMORY` is read from the disk
 MAX_DOCUMENT_BYTES = 160 * MB
+IN_MEMORY = 32 * MB
 #: what the documents in one backup may unpack to while they are read for
 #: prices: this, and eight times the room they take in the backup. A real one
 #: says about twice its own size at most, even without a picture in it, so the
 #: number of shares never decides whether they come back; only a file made to
 #: unpack to a thousand times its size runs out
 MAX_DOCUMENT_TEXT = 32 * MB
+#: how long a backup may take to be judged, in seconds of processor time, of
+#: which the server gives this process half. The most text a backup can have
+#: takes about forty; nobody can save while a restore does this
+MAX_WORK_S = 180
 #: how much text goes into one file before the next is started
 DATA_PART_BYTES = 24 * MB
 #: A backup waits this long to be downloaded, and the parts of an unfinished
@@ -135,6 +152,7 @@ _SPARE = 32 * 1024
 #: the settings key a restore signs the database with; never in a backup
 MARKER = "backup.restoreId"
 _SET = re.compile(r"[0-9a-f]{16}")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC")
 _PIECE = re.compile(r"(.+)#(\d{1,4})-(\d{1,4})", re.S)
 
 
@@ -394,7 +412,7 @@ def create_set() -> dict:
     no longer has; both are normally 0.
     """
     try:
-        with maintenance.writing():
+        with maintenance.one_backup(), maintenance.writing():
             sweep(making=True)
             name = secrets.token_hex(8)
             folder = _folder("out") / name
@@ -415,7 +433,7 @@ def _finish_set(folder: Path) -> dict:
     from . import catalogue_share as share_mod
 
     shares, named, counts = share_mod.Carried(), set(), {}
-    files = _library()
+    files: list[tuple[str, Path]] = []
 
     def room() -> None:
         total = sum(path.stat().st_size for _, path in files if path.is_file())
@@ -428,8 +446,9 @@ def _finish_set(folder: Path) -> dict:
         room()
         return files
 
-    room()
     with _one_moment() as db:
+        files.extend(_library())              # after that moment: see `missing`
+        room()
         parts, vanished = _write_parts(
             folder, _texts(_tables(db, shares, named), counts), all_files)
     gone = len(named - {name for name, _ in files})
@@ -453,12 +472,13 @@ def _finish_set(folder: Path) -> dict:
     if (len(paths) > MAX_PARTS or any(p.stat().st_size > MAX_RESTORE_BYTES for p in paths)
             or sum(p.stat().st_size for p in paths) > MAX_SET_BYTES):
         raise BackupError(_TOO_MUCH)
+    loaded = []
     try:
         loaded = _open_set(paths)
+        # and in half the time, because the day it is needed may be a slow one
+        manifest["refused"] = _Plan(loaded, "", most=MAX_WORK_S / 2).refused
     except BackupTooLarge:
         raise BackupError(_TOO_MUCH)
-    try:
-        manifest["refused"] = _Plan(loaded, "").refused
     finally:
         _close(loaded)
     # written last: a folder without it is a backup that was never finished
@@ -531,6 +551,7 @@ def create() -> tuple[bytes, dict]:
 
 _NOT_OURS = "This is not a valid Elite Marcom backup file. Nothing was changed."
 _DAMAGED = "This backup file is damaged. Nothing was changed."
+_TOO_SLOW = "That backup takes too long to read. Nothing was changed."
 _INCOMPLETE = ("This backup is incomplete: it has no list of {}, and every backup has one. "
                "Nothing was changed.")
 _NOT_WRITTEN = ("The files in this backup could not be put in place, which can mean the disk "
@@ -605,6 +626,8 @@ class _Archive(zipfile.ZipFile):
             self._source = source.open("rb")
         try:
             super().__init__(_Bounded(self._source))
+            #: how long the list of what it holds is
+            self.index = self._source.seek(0, os.SEEK_END) - self.start_dir
         except BaseException:
             self.close()
             raise
@@ -670,15 +693,20 @@ class _Json:
             try:
                 found, end = self._read(self.text, self.at)
                 if end < len(self.text):      # or a number could go on in the next piece
-                    self.at = end
+                    # what was read is not kept as text while the row is judged
+                    self.text, self.at = ((self.text[end:], 0) if end > MB else (self.text, end))
                     return found
             except ValueError as exc:
                 wrong = exc
             rest = self.text[self.at:]
-            if len(rest) > MAX_ROW or json_structure(rest) > MAX_ROW_STRUCTURE:
+            if len(rest) > MAX_ROW or json_structure(rest) > MAX_STRUCTURE:
                 raise BackupTooLarge
             if not self._fill():
                 raise wrong or ValueError("not JSON")
+            # as much again before the next try, or a row of thirty pieces is
+            # read from its start thirty times
+            while len(self.text) < min(2 * len(rest), MAX_ROW) and self._fill():
+                pass
 
 
 #: what `_rows` says once for every list that is there, whatever is in it
@@ -696,7 +724,8 @@ def _rows(z: zipfile.ZipFile):
     else:
         while True:
             key = text.value()
-            if not isinstance(key, str) or key in named or len(named) > 100:
+            if (not isinstance(key, str) or len(key) > MAX_NAME or key in named
+                    or len(named) > 100):
                 raise ValueError("not a list of ours")
             named.add(key)
             text.take(":")
@@ -724,7 +753,33 @@ def _rows(z: zipfile.ZipFile):
         raise ValueError("something after the end")
 
 
-def _load(source, known: bool = False) -> tuple[zipfile.ZipFile, dict, dict[str, int]]:
+def _manifest(z: zipfile.ZipFile) -> dict:
+    """What a file says about itself, as far as anybody here reads it. The
+    rest is dropped, and what is not what it should be with it: this is kept
+    for every file of a backup, and goes to the browser."""
+    if z.getinfo("manifest.json").file_size > MAX_MANIFEST:
+        raise BackupError(_NOT_OURS)
+    said = json.loads(b"".join(_unpacked(z, "manifest.json")))
+    if not isinstance(said, dict):
+        raise BackupError(_NOT_OURS)
+
+    def numbers(found, keys) -> dict:
+        return {key: found[key] for key in keys if isinstance(found, dict)
+                and type(found.get(key)) is int and 0 <= found[key] < 2 ** 53}
+
+    out = numbers(said, ("version", "part", "parts", "createdAt"))
+    for key, like in (("set", _SET), ("createdAtHuman", _DAY)):
+        if isinstance(said.get(key), str) and like.fullmatch(said[key]):
+            out[key] = said[key]
+    # the version before this one had a budget for shared catalogues, and noted
+    # in the second how many came without what
+    for key, keys in (("counts", _COUNTED), ("catalogueSharesTrimmed", ("assets", "pdfs"))):
+        if isinstance(said.get(key), dict):
+            out[key] = numbers(said[key], keys)
+    return out
+
+
+def _load(source, known: bool = False) -> tuple[_Archive, dict, dict[str, int]]:
     """Open, measure and check one uploaded file without writing anything:
     (the archive, its manifest, how many rows each of its lists has). `source`
     is its bytes, its path, or the open file itself. `known`: this was done
@@ -747,16 +802,16 @@ def _load(source, known: bool = False) -> tuple[zipfile.ZipFile, dict, dict[str,
         if (len(members) > MAX_MEMBERS
                 or sum(m.file_size for m in members) > MAX_EXPANDED_BYTES):
             raise BackupTooLarge
+        # a file is read by its name: a name that is there fifty thousand times
+        # is the one large file fifty thousand times
+        if len(set(z.namelist())) < len(members):
+            raise BackupError(_NOT_OURS)
         # what this panel writes, and what `_unpacked` can hold to its size:
         # the others unpack a whole block before they can be stopped
         if any(m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                for m in members):
             raise BackupError(_NOT_OURS)
-        if z.getinfo("manifest.json").file_size > MB:
-            raise BackupError(_NOT_OURS)
-        manifest = json.loads(b"".join(_unpacked(z, "manifest.json")))
-        if not isinstance(manifest, dict):
-            raise BackupError(_NOT_OURS)
+        manifest = _manifest(z)
         if z.getinfo("data.json").file_size > MAX_SET_DATA_BYTES:
             raise BackupTooLarge
         if manifest.get("version") not in (BACKUP_VERSION, PART_VERSION):
@@ -786,7 +841,7 @@ def _open_set(sources: list, known: bool = False) -> list:
     """The files of one backup, all open, if that is not too much together:
     each of two hundred can be inside its own limits and still fill the disk."""
     loaded: list = []
-    names = unpacked = text = 0
+    names = unpacked = text = index = 0
     try:
         for source in sources:
             loaded.append(_load(source, known))
@@ -794,7 +849,9 @@ def _open_set(sources: list, known: bool = False) -> list:
             names += len(z.infolist())
             unpacked += sum(m.file_size for m in z.infolist())
             text += z.getinfo("data.json").file_size
-            if (names > MAX_MEMBERS or unpacked > MAX_SET_BYTES or text > MAX_SET_DATA_BYTES):
+            index += z.index
+            if (names > MAX_MEMBERS or unpacked > MAX_SET_BYTES or text > MAX_SET_DATA_BYTES
+                    or index > MAX_INDEX):
                 raise BackupTooLarge
         return loaded
     except BaseException:
@@ -812,16 +869,16 @@ def _place(manifest: dict) -> tuple[str, int, int] | None:
     file is a whole backup."""
     if manifest["version"] == BACKUP_VERSION:
         return None
-    name, part, parts = (manifest.get(k) for k in ("set", "part", "parts"))
-    if not (isinstance(name, str) and _SET.fullmatch(name) and type(part) is int
-            and type(parts) is int and 1 < parts <= MAX_PARTS and 1 <= part <= parts):
+    name, part, parts = manifest.get("set"), manifest.get("part", 0), manifest.get("parts", 0)
+    if not (name and 1 < parts <= MAX_PARTS and 1 <= part <= parts):
         raise BackupError(_NOT_OURS)
     return name, part, parts
 
 
 def inspect(source) -> dict:
-    z, manifest, counts = _load(source)
-    z.close()
+    with _alone():
+        z, manifest, counts = _load(source)
+        z.close()
     # one file of several cannot say what the others hold
     return {**_summary(manifest, counts),
             "leftAlone": [] if _place(manifest) else list(_untouched(counts).values())}
@@ -830,10 +887,10 @@ def inspect(source) -> dict:
 def _summary(manifest: dict, counts: dict) -> dict:
     counts = {key: counts.get(key, 0) for key in _COUNTED}
     if _place(manifest):                      # one part holds only its share of them
-        whole = manifest.get("counts")
-        counts = {key: whole[key] if isinstance(whole, dict) and type(whole.get(key)) is int
-                  else n for key, n in counts.items()}
-    return {"manifest": manifest, "counts": counts}
+        counts.update(manifest.get("counts", {}))
+    trimmed = manifest.get("catalogueSharesTrimmed", {})
+    return {"manifest": manifest, "counts": counts,
+            "leftOut": {"photographs": trimmed.get("assets", 0), "documents": trimmed.get("pdfs", 0)}}
 
 
 def _members(loaded: list) -> tuple[dict[str, list], int]:
@@ -893,21 +950,45 @@ class _Documents:
         from . import catalogue
 
         pieces = self.members.get("catalogue-shares/" + name)
-        if (not pieces or not _starts(pieces).startswith(b"%PDF-")
-                or sum(z.getinfo(part).file_size for z, part in pieces) > MAX_DOCUMENT_BYTES):
+        size = sum(z.getinfo(part).file_size for z, part in pieces or ())
+        if not size or size > MAX_DOCUMENT_BYTES or not _starts(pieces).startswith(b"%PDF-"):
             return False
-        whole = io.BytesIO()                  # a joined list would be in memory twice
-        whole.writelines(_content_of(pieces))
         mine = min(self.room, catalogue.MAX_TEXT_BYTES)
         self.room -= mine
         try:
-            self.room += catalogue.assert_price_free(whole.getvalue(), mine)
+            with _at_hand(pieces, size) as document:
+                self.room += catalogue.assert_price_free(document, mine)
         except catalogue.CatalogueError:
             return False
         return True
 
 
-def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str]
+@contextmanager
+def _at_hand(pieces: list, size: int):
+    """A whole file, to be searched from end to end."""
+    if size <= IN_MEMORY:
+        whole = io.BytesIO()                  # a joined list would be in memory twice
+        whole.writelines(_content_of(pieces))
+        yield whole.getvalue()
+        return
+    with tempfile.TemporaryFile(dir=config.RUNTIME_DIR) as f:
+        f.writelines(_content_of(pieces))
+        f.flush()
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as whole:
+            yield whole
+
+
+def _clock(most: float):
+    """To be asked before every row and every file whether there is still time."""
+    until = time.thread_time() + most
+
+    def in_time() -> None:
+        if time.thread_time() > until:
+            raise BackupTooLarge(_TOO_SLOW)
+    return in_time
+
+
+def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str], in_time
                 ) -> tuple[list[tuple[Path, list]], int, int, int]:
     """Where each file may go: (writes, library files, share files, refused).
 
@@ -958,6 +1039,7 @@ def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str
     writes: list[tuple[Path, list]] = []
     library = shared = refused = 0
     for name, pieces in members.items():
+        in_time()
         prefix = next((p for p in stores if name.startswith(p)), None)
         rel = name[len(prefix or ""):]
         if prefix == "catalogue-shares/" and rel in lapsed:
@@ -981,7 +1063,7 @@ def _setting(key: str, raw: str):
     from . import mailer, media
     from .admin_api import clean_setting
 
-    value = json.loads(raw)
+    value = json_loads(raw)
     if key == "brand.tokens" and isinstance(value, dict):
         return {**media.clean_brand_tokens(value), "themeSetAt": int(value.get("themeSetAt") or 0)}
     if key == "hero.config" and isinstance(value, dict):
@@ -1048,8 +1130,8 @@ class _Stage:
         self.files: dict = {}
 
     def _open(self, key: str, mode: str):
-        # a backup can hold half a character, which is for the database to refuse
-        return (self.folder / f"rows-{key}").open(mode, encoding="utf-8", errors="surrogatepass")
+        # half a character cannot be written here, nor in the database
+        return (self.folder / f"rows-{key}").open(mode, encoding="utf-8")
 
     def add(self, key: str, row) -> None:
         if key not in self.files:
@@ -1076,7 +1158,8 @@ class _Plan:
     that the panel could not have saved is left out and counted.
     """
 
-    def __init__(self, loaded: list, by: str, stage: _Stage | None = None):
+    def __init__(self, loaded: list, by: str, stage: _Stage | None = None,
+                 most: float | None = None):
         from . import catalogue_share as share_mod
         from . import jobs
 
@@ -1091,6 +1174,7 @@ class _Plan:
         self._addresses: set[str] = set()         # and what each is called on the website
         self._moved: list[tuple] = []
         members, broken = _members(loaded)
+        in_time = _clock(MAX_WORK_S if most is None else most)
         self.links = share_mod.Returning(_Documents(members))
         try:
             for z, _, _ in loaded:
@@ -1099,6 +1183,7 @@ class _Plan:
                         continue
                     self.counts.setdefault(key, 0)
                     if row is not _HERE:
+                        in_time()
                         self.counts[key] += 1
                         self._judge(key, row)
                 if sum(self.counts.values()) > MAX_SET_ROWS:
@@ -1119,10 +1204,14 @@ class _Plan:
             if stage is not None:
                 stage.close()
         self.writes, self.library, self.shared, files = _plan_files(
-            members, self.links.owned, self.links.lapsed)
+            members, self.links.owned, self.links.lapsed, in_time)
         self.refused += self.links.refused + broken + files
 
     def _put(self, key: str, row) -> None:
+        # the database would say this too, but not before the files have moved
+        if any(isinstance(v, int) and not -2 ** 63 <= v < 2 ** 63
+               for v in (row.values() if isinstance(row, dict) else row)):
+            raise OverflowError(key)
         if self.stage is not None:
             self.stage.add(key, row)
 
@@ -1151,7 +1240,7 @@ class _Plan:
                 self.refused += not whole
         elif key == "jobSlugs":
             moved = (r["slug"], r["job_id"], int(r.get("moved_at") or 0))
-            if jobs.slug_ok(moved[0]) and isinstance(moved[1], str):
+            if jobs.slug_ok(moved[0]) and jobs.id_ok(moved[1]):
                 self._moved.append(moved)
             else:
                 self.refused += 1
@@ -1335,6 +1424,20 @@ def restore(source, by: str) -> dict:
     answers 0. `untouched` are the lists it does not have, which are as they
     were.
     """
+    with _alone():
+        return _restore(source, by)
+
+
+@contextmanager
+def _alone():
+    try:
+        with maintenance.one_backup():
+            yield
+    except maintenance.Busy as exc:
+        raise BackupBusy(str(exc))
+
+
+def _restore(source, by: str) -> dict:
     loaded, held = [_load(source)], None
     try:
         with maintenance.alone():
@@ -1390,23 +1493,25 @@ def _hold(source, place: tuple[str, int, int]) -> dict:
     put together at a time: a part of another starts again with that one."""
     name, part, parts = place
     target = _held(name, part)
-    for other in _folder("in").glob("*"):
-        if other.name != name:
-            shutil.rmtree(other, ignore_errors=True)
+    others = [f for f in _folder("in").glob("*") if f.name != name]
     source = io.BytesIO(source) if isinstance(source, bytes) else source
     size = source.seek(0, os.SEEK_END)
     whole = size + sum(p.stat().st_size for p in target.parent.glob("*.zip") if p != target)
     if whole > MAX_SET_BYTES:
         raise BackupTooLarge
-    _check_room(size + whole)                 # and to unpack what is here by then
+    # and to unpack what is here by then. What is left of another backup goes
+    _check_room(size + whole - sum(p.stat().st_size for f in others for p in f.glob("*.zip")))
+    for other in others:
+        shutil.rmtree(other, ignore_errors=True)
+    coming = target.with_suffix(".coming")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        coming = target.with_suffix(".coming")
         with coming.open("wb") as out:
             source.seek(0)
             shutil.copyfileobj(source, out, MB)
         os.replace(coming, target)
     except OSError as exc:
+        coming.unlink(missing_ok=True)
         print(f"[backup] part not kept: {type(exc).__name__}", flush=True)
         raise BackupNotNow(_NOT_WRITTEN)
     have = [n for n in range(1, parts + 1) if _held(name, n).is_file()]
@@ -1453,7 +1558,9 @@ _WRITE = {
 def _write_rows(conn, plan: _Plan, stage: _Stage) -> None:
     """The lists the backup has, and no other. The caller commits."""
     from . import catalogue_share as share_mod
+    from . import media
 
+    library = {r["file"]: tuple(r) for r in conn.execute(f"SELECT {_TABLES['media'][1]} FROM media")}
     for key, (empty, insert) in _WRITE.items():
         if key not in plan.counts:
             continue
@@ -1463,6 +1570,15 @@ def _write_rows(conn, plan: _Plan, stage: _Stage) -> None:
         if empty:
             conn.execute(empty)
         conn.executemany(insert, stage.rows(key))
+    for r in conn.execute("SELECT file FROM media"):
+        library.pop(r["file"], None)
+    if library:
+        # every backup lists the library, and not everything that shows a
+        # picture from it: what was left alone keeps its picture's entry too
+        still = media.shown(conn)
+        conn.executemany(_WRITE["media"][1], [
+            row for file, row in library.items()
+            if file in still and (media.MEDIA_DIR / file).is_file()])
     share_mod.write_state(conn, *(stage.rows(key) if key in plan.counts else None
                                   for key in ("catalogueShares", "catalogueAssets")))
 
@@ -1520,13 +1636,13 @@ def _apply(loaded: list, by: str) -> _Plan:
 
 def _after_commit(plan: _Plan) -> None:
     """The website is the backup's from here on. What is left is to forget what
-    was remembered about the old one, and its documents: they were made for
-    links that no longer answer."""
+    was remembered about the old one, and the documents nobody's link leads to
+    any more."""
     from . import catalogue_share as share_mod
 
     share_mod.forget_all()
     if "catalogueShares" in plan.counts:
-        ours = set(plan.links.owned.values())
+        ours = {*plan.links.owned.values(), *plan.links.staying}
         for path in share_mod.pdf_dir().glob("*.pdf"):
             if path.name not in ours:
                 path.unlink(missing_ok=True)

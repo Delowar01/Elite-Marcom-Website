@@ -40,6 +40,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from . import config
+from .security import json_loads
 
 SEED_FILE = Path(__file__).parent / "data" / "jobs.json"
 
@@ -488,6 +489,10 @@ def _clean(values: dict, existing: dict | None, longest: int = RICH_MAX) -> dict
 _ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 
 
+def id_ok(job_id: object) -> bool:
+    return isinstance(job_id, str) and bool(_ID_RE.fullmatch(job_id))
+
+
 def slug_ok(slug: object) -> bool:
     return isinstance(slug, str) and bool(_SLUG_RE.fullmatch(slug)) and slug not in _RESERVED_SLUGS
 
@@ -495,11 +500,10 @@ def slug_ok(slug: object) -> bool:
 def restored_row(row: dict) -> tuple | None:
     """A vacancy out of a backup, or None when this module could not have
     saved it: (id, slug, status, data, order, created, updated, published)."""
-    if (not isinstance(row["id"], str) or not _ID_RE.fullmatch(row["id"])
-            or not slug_ok(row["slug"]) or row["status"] not in STATUSES):
+    if not id_ok(row["id"]) or not slug_ok(row["slug"]) or row["status"] not in STATUSES:
         return None
     try:
-        stored = json.loads(row["data"])
+        stored = json_loads(row["data"])
         if stored.get("poster") and not stored.get("featuredImage"):
             stored["featuredImage"] = stored["poster"]
         data = _clean(stored, None, STORED_MAX)

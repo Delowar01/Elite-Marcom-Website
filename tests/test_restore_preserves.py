@@ -15,17 +15,18 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
 
 from server import adminauth as aa
-from server import backup
+from server import backup, catalogue_share as cs
 from server import config, content, jobs, media
 from server.main import app
 
-from tests.backup_helpers import WEBP
+from tests.backup_helpers import PDF, WEBP, asset_name
 from tests.test_backup_restore import (SVG, TOKEN, archive, share_row, signed_in,  # noqa: F401
                                        stores)
 from tests.test_backup_sets import send
@@ -149,6 +150,87 @@ def test_a_shared_link_goes_on_answering(full):
     backup.restore(archive(**{k: [] for k in MANDATORY}), "test")
     answer = TestClient(app).get(f"/catalogue/{TOKEN}/index.json")
     assert answer.status_code == 200 and answer.json()["items"][0]["name"] == "Bottle"
+
+
+@pytest.fixture
+def with_files(stores):
+    """A client's catalogue with a photograph and a document of its own."""
+    share = share_row(snapshot=json.dumps({"title": "Summer gifts", "products": [
+        {"name": "Bottle", "img": [asset_name(WEBP)[:-5]]}]}))
+    blob = archive([("catalogue-shares/share-7.pdf", PDF),
+                    ("catalogue-assets/" + asset_name(WEBP), WEBP)], catalogueShares=[share])
+    assert backup.restore(blob, "before")["refused"] == 0
+    assert answers() == ALL_THERE
+    return share
+
+
+def answers() -> tuple:
+    c = TestClient(app)
+    page = c.get(f"/catalogue/{TOKEN}/index.json")
+    return (page.status_code == 200 and page.json()["allowPdf"],
+            c.get(f"/catalogue/{TOKEN}/i/{asset_name(WEBP)}").content == WEBP,
+            c.get(f"/catalogue/{TOKEN}/pdf").content == PDF)
+
+
+ALL_THERE = (True, True, True)
+
+
+def test_and_so_do_its_pictures_and_its_document(with_files):
+    backup.restore(archive(bare=True, **{k: [] for k in MANDATORY}), "test")
+    cs.cleanup(grace=0)
+    assert answers() == ALL_THERE
+
+
+@pytest.mark.parametrize("name", [cs.pdf_name, cs._numbered_name])
+def test_a_document_the_backup_had_no_room_for_is_not_taken_from_the_client(with_files, name):
+    """The version before this one left a document out when its backup got too
+    large, and wrote the share down as having none. The document is here."""
+    row = aa._connect().execute("SELECT * FROM catalogue_shares").fetchone()
+    os.replace(cs.pdf_path(row), cs.pdf_dir() / name(row))      # an older server's name for it
+    aa._connect().execute("UPDATE catalogue_shares SET pdf_file=?", (name(row),))
+    aa._connect().commit()
+    left_out = {**with_files, "pdf_file": "", "pdf_bytes": 0}
+    assert backup.restore(archive(catalogueShares=[left_out]), "test")["refused"] == 0
+    assert answers() == ALL_THERE
+    assert cs.listing()[0]["pdfBytes"] == len(PDF)
+
+
+@pytest.mark.parametrize("over", [{"token_hash": cs.hash_token("another client")}, {"id": 8},
+                                  {"allow_pdf": 0}, {"expires_at": 5}, {"revoked_at": 5}])
+def test_only_the_same_live_link_keeps_the_document_that_is_here(with_files, over):
+    left_out = {**with_files, "pdf_file": "", "pdf_bytes": 0, **over}
+    backup.restore(archive(catalogueShares=[left_out]), "test")
+    assert not cs.listing()[0]["pdfBytes"] and not list(cs.pdf_dir().glob("*.pdf"))
+
+
+SHOWN = "/media/" + PICTURE["file"]
+
+
+@pytest.mark.parametrize("key,row", [
+    ("jobPosts", {**JOB, "data": json.dumps({**json.loads(JOB["data"]), "featuredImage": SHOWN})}),
+    ("rentals", {**CHAIR, "image": SHOWN}),
+    ("customPages", PAGE)])
+def test_what_is_left_alone_keeps_its_picture_in_the_library(stores, key, row):
+    """Every backup lists the library, and not everything that shows a picture
+    from it. The file stays either way: without its row nobody could find it,
+    describe it or delete it, and the page would forget its size."""
+    media.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    (media.MEDIA_DIR / PICTURE["file"]).write_bytes(WEBP)
+    other = {**PICTURE, "file": "f" * 16 + ".webp"}
+    (media.MEDIA_DIR / other["file"]).write_bytes(WEBP)
+    words = [{**TEXT, "page": PAGE["slug"], "key": "seo.ogImage", "value": SHOWN}]
+    backup.restore(archive(**{key: [row]}, media=[{**PICTURE, "alt": "Our stand"}, other],
+                           content=words if key == "customPages" else []), "before")
+    backup.restore(archive(bare=True, **{k: [] for k in MANDATORY}), "test")
+    assert [(m["file"], m["alt"]) for m in media.library_list()] == [(PICTURE["file"], "Our stand")]
+
+
+def test_a_picture_nothing_shows_any_more_is_not_kept(full):
+    """The backup has every list, so it knows about every picture."""
+    (media.MEDIA_DIR / PICTURE["file"]).parent.mkdir(parents=True, exist_ok=True)
+    (media.MEDIA_DIR / PICTURE["file"]).write_bytes(WEBP)
+    backup.restore(archive(**EMPTY), "test")
+    assert media.library_list() == []
 
 
 def test_an_old_address_of_a_vacancy_goes_on_leading_to_it(full):
@@ -295,4 +377,14 @@ def test_the_panel_says_what_was_left_alone_before_and_after(full):
     assert send(c, head, blob, "inspect").json()["leftAlone"] == names
     assert send(c, head, blob).json()["leftAlone"] == names
     entry = next(e for e in aa.audit_list(limit=20) if e["action"] == "backup.restored")
-    assert "jobPosts" in entry["detail"] and "catalogueShares" in entry["detail"]
+    assert json.loads(entry["detail"])["untouched"] == [k for k in OPTIONAL if k != "rentals"]
+
+
+@pytest.mark.parametrize("said,shown", [({"assets": 2, "pdfs": 1}, [2, 1]), ({"assets": "<b>"}, [0, 0]),
+                                        ([5], [0, 0]), (None, [0, 0])])
+def test_the_panel_says_what_an_older_backup_had_no_room_for(stores, said, shown):
+    """Its manifest does, and nobody could see it."""
+    c, head = signed_in()
+    blob = archive(manifest={"version": 1, "catalogueSharesTrimmed": said})
+    for route in ("inspect", "restore"):
+        assert send(c, head, blob, route).json()["leftOut"] == {"photographs": shown[0], "documents": shown[1]}

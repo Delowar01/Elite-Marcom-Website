@@ -27,10 +27,22 @@ class Busy(Exception):
     """Somebody else holds it. Says so in words an admin can act on."""
 
 
-def _open(wait: float) -> sqlite3.Connection:
+def _open(wait: float, name: str = "restore-lock.db") -> sqlite3.Connection:
     config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(config.RUNTIME_DIR / "restore-lock.db", timeout=wait,
+    return sqlite3.connect(config.RUNTIME_DIR / name, timeout=wait,
                            isolation_level=None, check_same_thread=False)
+
+
+@contextmanager
+def _nobody_else(conn: sqlite3.Connection, busy: str):
+    try:
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError:
+            raise Busy(busy) from None
+        yield
+    finally:
+        conn.close()
 
 
 @contextmanager
@@ -52,13 +64,19 @@ def writing():
 @contextmanager
 def alone(wait: float | None = None):
     """Held by a restore, from its first check to its last file."""
-    conn = _open(WAIT_S if wait is None else wait)
-    try:
-        try:
-            conn.execute("BEGIN EXCLUSIVE")
-        except sqlite3.OperationalError:
-            raise Busy("Another restore, or something still being saved, is in the way. "
-                       "Nothing was changed; please try again in a minute.") from None
+    with _nobody_else(_open(WAIT_S if wait is None else wait),
+                      "Another restore, or something still being saved, is in the way. "
+                      "Nothing was changed; please try again in a minute."):
         yield
-    finally:
-        conn.close()
+
+
+@contextmanager
+def one_backup():
+    """Held while a backup is made, checked or restored. Each of those may take
+    all the memory and all the room on the disk that there is for it, so there
+    is one at a time; saving goes on meanwhile. Whoever comes second is told
+    so at once: those who wait would hold the threads the website runs on."""
+    with _nobody_else(_open(0, "backup-lock.db"),
+                      "Another backup is being made, checked or restored. Nothing was changed; "
+                      "please try again in a minute."):
+        yield
