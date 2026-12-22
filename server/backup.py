@@ -57,6 +57,7 @@ named after its content and a document after its link.
 from __future__ import annotations
 
 import codecs
+import functools
 import io
 import json
 import mmap
@@ -172,6 +173,20 @@ class BackupTooLarge(BackupError):
 class BackupNotNow(BackupError):
     """There is nothing wrong with the backup. The server cannot take it as it
     is: no room, or something is in the way."""
+
+
+def _forgotten(work):
+    """An error keeps every step it came through, and with them whatever they
+    were reading, for as long as somebody has the error. What went wrong with a
+    backup is a sentence, so it leaves here without the rest."""
+    @functools.wraps(work)
+    def run(*args, **kwargs):
+        try:
+            return work(*args, **kwargs)
+        except BackupError as exc:
+            exc.__traceback__ = exc.__context__ = exc.__cause__ = None
+            raise
+    return run
 
 
 class BackupBusy(BackupNotNow):
@@ -404,6 +419,7 @@ def _folder(kind: str) -> Path:
     return config.RUNTIME_DIR / "backup-parts" / kind
 
 
+@_forgotten
 def create_set() -> dict:
     """Make a backup on disk, in as many files as it takes, and describe it.
 
@@ -591,10 +607,10 @@ def _complete(lists) -> None:
 #: times what a website has; a list that is not here is short by itself, or is
 #: only ever read a row at a time.
 MOST = {
-    "content": (20_000, 10 * MB),
+    "content": (10_000, 10 * MB),
     "designs": (1_000, 10 * MB),
     "collections": (5_000, 10 * MB),
-    "customPages": (500, MB),
+    "customPages": (300, MB),
     "jobPosts": (1_000, 10 * MB),
     "jobSlugs": (5_000, MB),
     "jasaniHidden": (50_000, 20 * MB),
@@ -720,20 +736,19 @@ class _Json:
     def value(self):
         self.next()
         while True:
-            wrong = None
             try:
                 found, end = self._read(self.text, self.at)
                 if end < len(self.text):      # or a number could go on in the next piece
                     # what was read is not kept as text while the row is judged
                     self.text, self.at = ((self.text[end:], 0) if end > MB else (self.text, end))
                     return found
-            except ValueError as exc:
-                wrong = exc
+            except ValueError:
+                pass                          # not kept: it has the whole text
             rest = self.text[self.at:]
             if len(rest) > MAX_ROW or json_structure(rest) > MAX_STRUCTURE:
                 raise BackupTooLarge
             if not self._fill():
-                raise wrong or ValueError("not JSON")
+                raise ValueError("not JSON")
             # as much again before the next try, or a row of thirty pieces is
             # read from its start thirty times
             while len(self.text) < min(2 * len(rest), MAX_ROW) and self._fill():
@@ -912,6 +927,7 @@ def _place(manifest: dict) -> tuple[str, int, int] | None:
     return name, part, parts
 
 
+@_forgotten
 def inspect(source) -> dict:
     with _alone():
         z, manifest, counts = _load(source)
@@ -1456,6 +1472,7 @@ def recover_interrupted(wait: float | None = None) -> None:
         print(f"[backup] an unfinished restore is waiting: {type(exc).__name__}", flush=True)
 
 
+@_forgotten
 def restore(source, by: str) -> dict:
     """Replace panel-owned data with a backup's contents (admin accounts,
     sessions and customer submissions are never touched).

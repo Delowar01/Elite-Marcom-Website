@@ -7,10 +7,15 @@ half a processor, so one of them would stop it for everybody.
 """
 from __future__ import annotations
 
+import gc
 import io
 import json
+import platform
+import subprocess
+import sys
 import threading
 import time
+import tracemalloc
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +31,7 @@ from tests.test_backup_restore import (NOTHING, archive, content_rows, seed_cont
 from tests.test_backup_sets import send
 from tests.test_restore_limits import MB, peak_of, two_files, waiting
 from tests.test_restore_preserves import in_files
-from tests.test_restore_safety import HIDDEN, JOB, PAGE, PICTURE, TEXT
+from tests.test_restore_safety import HIDDEN, JOB, PAGE, PICTURE, TEXT, item
 from tests.test_share_ownership import page
 
 
@@ -444,11 +449,11 @@ def test_a_small_upload_asks_who_sends_it_before_it_is_read(stores, path):
 def test_a_long_row_is_not_read_again_for_every_piece_of_it(monkeypatch):
     """Four bytes for a letter: thirty-two pieces for one row, each of them
     another try from the start."""
-    row = (json.dumps(["\U0001f600" * 4_500_000], ensure_ascii=False) + "\n").encode()
+    row = (json.dumps(["\U0001f600" * 2_700_000], ensure_ascii=False) + "\n").encode()
     text = backup._Json(row[n:n + MB] for n in range(0, len(row), MB))
     tried, real = [], text._read
     monkeypatch.setattr(text, "_read", lambda *a: tried.append(1) or real(*a))
-    assert len(text.value()[0]) == 4_500_000 and text.next() == ""
+    assert len(text.value()[0]) == 2_700_000 and text.next() == ""
     assert len(tried) < 9
 
 
@@ -465,11 +470,11 @@ def test_a_long_row_is_in_memory_a_few_times_and_not_ten(stores):
     """Its text as it was read, the row, and what is written inside it: each
     was kept until the row had been judged and its document read."""
     product = {"name": "a", "desc": "\U0001f600" * 9000}
-    row = share_row(pdf_file="", snapshot=json.dumps({"products": [product] * 420}, ensure_ascii=False))
+    row = share_row(pdf_file="", snapshot=json.dumps({"products": [product] * 330}, ensure_ascii=False))
     blob = spelled_out(catalogueShares=[row])
     once, info = 4 * len(row["snapshot"]), {}
     peak = peak_of(lambda: info.update(backup.restore(blob, "test")))
-    assert info["restoredShares"] == 1 and once > 14 * MB
+    assert info["restoredShares"] == 1 and once > 11 * MB
     assert peak < 3.8 * once
 
 
@@ -501,6 +506,8 @@ def rows_of(key: str, n: int, text: str = "") -> list[dict]:
         "rentals": lambda i: {"id": f"rent-{i}", "name": "Chair", "category": "Seating",
                               "description": text[:2000]},
         "jasaniHidden": lambda i: {**HIDDEN, "product_id": str(i)},
+        "media": lambda i: {**PICTURE, "id": i + 1},
+        "collections": lambda i: item(id=i + 1),
     }[key](i) for i in range(n)]
 
 
@@ -519,6 +526,17 @@ def test_a_list_has_no_more_rows_than_the_website_can_read(stores, monkeypatch, 
     first, second = in_files({**NOTHING, **more, key: rows_of(key, 4)[:2]}, {key: rows_of(key, 4)[2:]})
     backup.restore(first, "test")
     not_put_back(second)
+
+
+@pytest.mark.parametrize("key", list(backup.MOST))
+def test_every_one_of_them_is_as_long_as_was_measured_and_no_longer(stores, key):
+    """The real figure, one over: nothing here is set for the test."""
+    most = {"content": 10_000, "designs": 1_000, "collections": 5_000, "customPages": 300,
+            "jobPosts": 1_000, "jobSlugs": 5_000, "jasaniHidden": 50_000, "media": 20_000,
+            "rentals": 10_000}
+    with pytest.raises(backup.BackupTooMany):
+        backup.inspect(archive(**{key: rows_of(key, most[key] + 1)}))
+    backup.inspect(archive(**{key: rows_of(key, most[key])}))
 
 
 @pytest.mark.parametrize("key", ["content", "jobPosts", "rentals", "customPages"])
@@ -674,6 +692,87 @@ def test_the_first_page_of_a_catalogue_is_a_short_one(stores, more, whole):
     row = share_row(pdf_file="", snapshot=json.dumps({"products": [{"name": "a", **more}]}))
     info = backup.restore(archive(catalogueShares=[row]), "test")
     assert info["restoredShares"] == whole and info["refused"] == (not whole)
+
+
+@pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="this is about its memory")
+def test_memory_that_is_done_with_goes_back_to_the_system():
+    """It was kept for the next time, up to 64 MB for each thread that ever
+    read something large. Nothing was wrong with the backup that ended the
+    server: the visitors before it were."""
+    code = """if True:
+        import re, sys, threading
+        import server.main
+
+        def used():
+            return int(re.search(r"RssAnon:\\s+(\\d+)", open("/proc/self/status").read())[1]) // 1024
+
+        def large():
+            for _ in range(3):
+                everybody.wait()
+                text = bytearray(b"x") * (12 << 20)
+                small.append(bytearray(2000))     # what is still in use beside it
+                everybody.wait()
+                del text
+
+        small, everybody, was = [], threading.Barrier(6), used()
+        them = [threading.Thread(target=large) for _ in range(6)]
+        [t.start() for t in them]
+        [t.join() for t in them]
+        print(used() - was)
+    """
+    done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, capture_output=True,
+                          text=True, timeout=60)
+    assert int(done.stdout) < 15, done.stderr
+
+
+TOO_LONG = {**TEXT, "value": "x" * (backup.MAX_ROW + MB)}
+
+
+@pytest.mark.parametrize("row", [TOO_LONG, '{"a": tru' + " " * 2 * MB], ids=["too long", "not JSON"])
+@pytest.mark.parametrize("how", ["inspect", "restore", "over the web"])
+def test_a_backup_that_was_refused_is_forgotten(stores, how, row):
+    """An error keeps every step it came through, and those the text they were
+    reading. A file of 112 KB, refused twelve times, ended the server."""
+    seed_content()
+    blob = archive(content=[row]) if row is TOO_LONG else in_one('{"content": [' + row)
+    if how == "over the web":
+        c, head = signed_in()
+
+        def ask():
+            assert send(c, head, blob, "inspect").status_code == 400
+    else:
+        def ask():
+            with pytest.raises(backup.BackupError):
+                getattr(backup, how)(io.BytesIO(blob), *["test"][:how == "restore"])
+    ask()
+    gc.collect()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        for _ in range(6):
+            ask()
+        assert tracemalloc.get_traced_memory()[0] < 3 * MB
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+
+
+def test_and_so_is_one_that_could_not_be_made(stores, monkeypatch):
+    backup.restore(archive(rentals=rows_of("rentals", 3, "word " * 300)), "test")
+    monkeypatch.setitem(backup.MOST, "rentals", (1, 10 ** 9))
+    gc.collect()
+    with pytest.raises(backup.BackupError) as found:
+        backup.create_set()
+    names = [f.name for f in found.traceback]
+    assert "_finish_set" not in names and found.value.__context__ is None
+
+
+def in_one(data: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", '{"version": 1}')
+        z.writestr("data.json", data)
+    return buf.getvalue()
 
 
 def test_only_as_many_files_as_a_form_has(stores):

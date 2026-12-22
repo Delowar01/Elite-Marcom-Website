@@ -94,7 +94,7 @@ def test_one_row_of_a_backup_cannot_be_made_of_millions_of_values(stores):
 
 
 def test_nor_can_a_shared_catalogue_inside_one(stores):
-    raw = '{"products":[],"title":[' + "{}," * 1_500_000 + "{}]}"
+    raw = '{"products":[],"title":[' + "{}," * 900_000 + "{}]}"
     row = share_row(snapshot=raw, pdf_file="")
     blob = archive(catalogueShares=[row])
     info = {}
@@ -110,17 +110,25 @@ def test_what_is_text_and_what_is_not(text, outside):
     assert json_structure(text) == outside
 
 
-def test_the_longest_real_catalogue_is_well_inside_the_limits():
+@pytest.mark.parametrize("words", ["ب, ", "word, ", "😀 ", '5" x 7" tray. ', '12"x4"\\ '])
+def test_the_longest_real_catalogue_is_well_inside_the_limits(words):
+    """An inch mark is four characters by the time it is in a row: a catalogue
+    of trays and screens is twice as long as one of chairs."""
     from server import catalogue
 
-    item = {"id": "1", "code": "ITGL 1", "name": "ب" * 9000, "description": ("ب, " * 9 + ". ") * 400,
-            "available": 10 ** 9, "availableKnown": True, "categories": ["ب " * 90] * 9,
-            "options": ["ب " * 90] * 50, **{k: "ب, " * 900 for k, _ in catalogue.SPEC_FIELDS}}
+    item = {"id": "1", "code": words * 200, "name": words * 3000, "description": words * 5000,
+            "available": 10 ** 9, "availableKnown": True, "categories": [words * 90] * 9,
+            "options": [words * 90] * 50, **{k: words * 900 for k, _ in catalogue.SPEC_FIELDS}}
     product = cs.snapshot_product(catalogue.to_dto(item), ["a" * 64] * 3, {})
     text = json.dumps({"title": "x", "products": [product] * catalogue.MAX_ITEMS}, ensure_ascii=False)
     row = json.dumps(share_row(snapshot=text), ensure_ascii=False)
-    assert 2 * len(row) < backup.MAX_ROW
+    assert 1.1 * len(row) < backup.MAX_ROW
     assert 2.5 * json_structure(text) < MAX_STRUCTURE
+
+
+def test_nor_are_they_higher_than_the_server_was_measured_with():
+    """At 8 MB and a million values, eleven rows that kept to them ended it."""
+    assert backup.MAX_ROW <= 5 * MB and MAX_STRUCTURE <= 500_000
 
 
 def test_the_longest_real_design_is_inside_them_too():
@@ -142,7 +150,7 @@ def test_the_longest_real_design_is_inside_them_too():
         "styles": dict.fromkeys(styles, look), "text": "A " * 1900} for n in range(200)}}
     design.validate_doc(doc)
     text = json.dumps(doc, ensure_ascii=False)
-    assert 1.5 * json_structure(text) < MAX_STRUCTURE and 2 * len(json.dumps(text)) < backup.MAX_ROW
+    assert 1.5 * json_structure(text) < MAX_STRUCTURE and 1.4 * len(json.dumps(text)) < backup.MAX_ROW
 
 
 def test_a_list_of_names_as_long_as_the_file_is_not_read(stores):

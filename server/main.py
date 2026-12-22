@@ -6,7 +6,9 @@ website-only API. No admin panel, no CMS, no user accounts.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
+import platform
 import re
 import time
 from pathlib import Path
@@ -22,6 +24,18 @@ from starlette.requests import ClientDisconnect
 from . import config, jasani, mailer, maintenance, notify, security, storage, supplier_video
 
 config.validate_startup()
+
+
+def _give_back_memory() -> None:
+    """Blocks of a megabyte and more go back to the system when they are done
+    with. The C library keeps them for the next time instead, more of them for
+    every thread that has had one, and this process may have 512 MB: whoever
+    came last paid for the backups and catalogues that were read before."""
+    if platform.libc_ver()[0] == "glibc":
+        ctypes.CDLL(None).mallopt(-3, 1024 * 1024)        # M_MMAP_THRESHOLD
+
+
+_give_back_memory()
 
 app = FastAPI(
     title="Elite Marcom Website API",
