@@ -285,6 +285,35 @@ def test_a_document_is_read_up_to_a_limit_and_refused_beyond_it(monkeypatch, pac
         cat.assert_price_free(page(pack(b"BT (Bottle) Tj ET " * 300)))
 
 
+def test_the_limit_does_not_end_where_it_is_used_up_exactly(monkeypatch):
+    """One byte below nothing was read as "no limit" by the unpacking."""
+    import tracemalloc
+
+    monkeypatch.setattr(cat, "MAX_TEXT_BYTES", 5_000)
+    bomb = b">>stream\n" + zlib.compress(b"\0" * 40_000_000) + b"\nendstream"
+    for used in range(3_950, 4_050):
+        tracemalloc.start()
+        try:
+            with pytest.raises(cat.CatalogueError, match="too large"):
+                cat.assert_price_free(page(b"x" * used) + bomb)
+            assert tracemalloc.get_traced_memory()[1] < 5_000_000, used
+        finally:
+            tracemalloc.stop()
+
+
+def test_a_stream_costs_at_least_what_it_takes_to_read(monkeypatch):
+    """In the old packing one can be long and say nothing."""
+    monkeypatch.setattr(cat, "MAX_TEXT_BYTES", 100_000)
+    silent = b">>stream\n!" + b" " * 10_000 + b"~>\nendstream"
+    assert cat.extract_text(b"%PDF-1.4 " + silent * 9) == ""
+    with pytest.raises(cat.CatalogueError, match="too large"):
+        cat.extract_text(b"%PDF-1.4 " + silent * 20)
+    picture = b"<< /Subtype /Image >>stream\nendstream "
+    assert cat.extract_text(b"%PDF-1.4 " + picture * 90) == ""
+    with pytest.raises(cat.CatalogueError, match="too large"):
+        cat.extract_text(b"%PDF-1.4 " + picture * 110)
+
+
 def test_the_limit_is_well_above_the_longest_catalogue_and_not_far_above():
     """A catalogue of 500 with every field full comes to 6 MB."""
     assert 12 * 1024 * 1024 <= cat.MAX_TEXT_BYTES <= 32 * 1024 * 1024
@@ -309,6 +338,22 @@ def test_small_files_that_unpack_to_a_lot_share_one_allowance(stores, monkeypatc
     monkeypatch.setattr(backup, "MAX_DOCUMENT_TEXT", 500_000)        # two and a half of them
     info = backup.restore(blown_up, "test")
     assert info["refused"] == 6 and len(documents_with_a_link()) == 2 and len(cs.listing()) == 5
+
+
+def test_a_tampered_backup_does_not_hold_up_every_save_for_long(stores):
+    """The most a document may say, in the slowest way to say it, many times."""
+    slow = zlib.compress(b"BT " + b"(a)" * 5_000_000 + b" ET", 9)
+    began = time.monotonic()
+    backup.restore(many(slow, 24), "test")
+    assert time.monotonic() - began < 40
+    assert len(documents_with_a_link()) <= 2
+
+
+def test_padding_a_file_does_not_buy_it_a_larger_allowance(stores, monkeypatch):
+    monkeypatch.setattr(backup, "MAX_DOCUMENT_TEXT", 400_000)        # two, and most of a third
+    padded = zlib.compress(b"BT (Bottle) Tj ET " * 10_000) + b"\nendstream" + b" " * 1_000_000
+    backup.restore(many(padded), "test")
+    assert len(documents_with_a_link()) == 2
 
 
 def test_a_backup_is_never_too_long_for_its_own_documents(stores, monkeypatch):

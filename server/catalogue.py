@@ -2112,6 +2112,9 @@ def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
     """
     out: list[str] = []
     for start, data in _between(pdf, *_STREAM):
+        room -= 1000                          # one that says nothing takes time too
+        if room < 0:
+            raise CatalogueError("the document is too large to check")
         head = pdf[max(0, start - 2500):start]
         if not head.rstrip().endswith(b">>"):
             continue                          # not a stream keyword at all
@@ -2120,8 +2123,11 @@ def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
             head = head[cut:]
         if _NOT_TEXT.search(head):
             continue
+        if len(data) > room:
+            raise CatalogueError("the document is too large to check")
         chunk = _decode_stream(data, room)
-        room -= len(chunk) + 64               # one with nothing in it takes time too
+        # never below nothing: the unpacking takes that for "no limit"
+        room -= max(len(chunk), len(data))
         for _, block in _between(chunk, *_TEXT_BLOCK):
             for piece in _strings(block):
                 body = piece.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\")
