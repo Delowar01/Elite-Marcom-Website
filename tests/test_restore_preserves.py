@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import zipfile
 
 import pytest
@@ -30,7 +31,7 @@ from tests.backup_helpers import PDF, WEBP, asset_name
 from tests.test_backup_restore import (SVG, TOKEN, archive, share_row, signed_in,  # noqa: F401
                                        stores)
 from tests.test_backup_sets import send
-from tests.test_restore_safety import HIDDEN, JOB, PAGE, PICTURE, TEXT, item
+from tests.test_restore_safety import HIDDEN, JOB, PAGE, PICTURE, TEXT, item, item_with
 
 SHARE = share_row(pdf_file="", pdf_bytes=0, allow_pdf=0,
                   snapshot=json.dumps({"title": "Summer gifts", "products": [{"name": "Bottle"}]}))
@@ -209,6 +210,7 @@ SHOWN = "/media/" + PICTURE["file"]
 @pytest.mark.parametrize("key,row", [
     ("jobPosts", {**JOB, "data": json.dumps({**json.loads(JOB["data"]), "featuredImage": SHOWN})}),
     ("rentals", {**CHAIR, "image": SHOWN}),
+    ("collections", item_with("image", SHOWN)),
     ("customPages", PAGE)])
 def test_what_is_left_alone_keeps_its_picture_in_the_library(stores, key, row):
     """Every backup lists the library, and not everything that shows a picture
@@ -223,6 +225,20 @@ def test_what_is_left_alone_keeps_its_picture_in_the_library(stores, key, row):
                            content=words if key == "customPages" else []), "before")
     backup.restore(archive(bare=True, **{k: [] for k in MANDATORY}), "test")
     assert [(m["file"], m["alt"]) for m in media.library_list()] == [(PICTURE["file"], "Our stand")]
+
+
+@pytest.mark.parametrize("where", ["design", "setting", "no file"])
+def test_and_so_does_one_that_a_design_or_a_setting_left_alone_shows(stores, where):
+    media.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    if where != "no file":
+        (media.MEDIA_DIR / PICTURE["file"]).write_bytes(WEBP)
+    look = json.dumps({"elements": {"main": {"styles": {"base": {"background-image": SHOWN}}}}})
+    backup.restore(archive(customPages=[PAGE], media=[PICTURE], designs=[] if where == "setting" else [
+        {"page": PAGE["slug"], "doc": look}]), "before")
+    if where == "setting":
+        aa.setting_set("brand.picture", SHOWN)
+    backup.restore(archive(bare=True, **{k: [] for k in MANDATORY}), "test")
+    assert [m["file"] for m in media.library_list()] == ([] if where == "no file" else [PICTURE["file"]])
 
 
 def test_a_picture_nothing_shows_any_more_is_not_kept(full):
@@ -388,3 +404,23 @@ def test_the_panel_says_what_an_older_backup_had_no_room_for(stores, said, shown
     blob = archive(manifest={"version": 1, "catalogueSharesTrimmed": said})
     for route in ("inspect", "restore"):
         assert send(c, head, blob, route).json()["leftOut"] == {"photographs": shown[0], "documents": shown[1]}
+
+
+def test_a_list_that_is_there_twice_is_not_guessed_at(full):
+    """Is it the one with everything, or the empty one after it?"""
+    lists = json.dumps(HERE)[:-1] + ', "jobPosts": []}'
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("manifest.json", '{"version": 1}')
+        z.writestr("data.json", lists)
+    with pytest.raises(backup.BackupError, match="Nothing was changed"):
+        backup.restore(buf.getvalue(), "test")
+    assert now_here() == full
+
+
+def test_the_panel_says_it_before_and_after_and_goes_on_saying_it():
+    """The note at the bottom is gone after a few seconds."""
+    js = (config.BASE_DIR / "server" / "adminui" / "assets" / "app.js").read_text(encoding="utf-8")
+    assert '" media files." + esc(notInIt(r2.data))' in js, "on Check file"
+    assert re.search(r'restored = "Backup from ".*?notInIt\(r2\.data\);', js, re.S), "after a restore"
+    assert """(restored ? '<p class="admin-inline-note">' + esc(restored)""" in js, "and it is shown"

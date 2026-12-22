@@ -234,7 +234,7 @@ def _conn():
     return aa._connect()
 
 
-def _ensure() -> None:
+def ensure() -> None:
     """The tables, and in a new one the roles that shipped with the website.
     Only in a new one: a list somebody has emptied, in the panel or by
     restoring a backup of an empty one, is an empty list."""
@@ -364,20 +364,20 @@ def public_url(slug: str) -> str:
 # ---------------- reading ----------------
 
 def all_jobs() -> list[dict]:
-    _ensure()
+    ensure()
     rows = _conn().execute(
         "SELECT * FROM job_posts ORDER BY sort_order, created_at DESC").fetchall()
     return [_row(r) for r in rows]
 
 
 def get(job_id: str) -> dict | None:
-    _ensure()
+    ensure()
     r = _conn().execute("SELECT * FROM job_posts WHERE id=?", (job_id,)).fetchone()
     return _row(r) if r else None
 
 
 def by_slug(slug: str) -> dict | None:
-    _ensure()
+    ensure()
     r = _conn().execute("SELECT * FROM job_posts WHERE slug=?", (slug,)).fetchone()
     return _row(r) if r else None
 
@@ -551,7 +551,7 @@ def unique_slug(base: str, job_id: str | None = None) -> str:
 
 
 def create(values: dict, by: str, status: str = "draft") -> dict:
-    _ensure()
+    ensure()
     from . import adminauth as aa
 
     if status not in ("draft", "published"):
@@ -649,7 +649,7 @@ def reorder(order: list[str], by: str) -> list[dict]:
     `public_jobs` still lifts featured posts above it."""
     from . import adminauth as aa
 
-    _ensure()
+    ensure()
     current = [j["id"] for j in all_jobs()]
     known = set(current)
     wanted = [i for i in order if i in known]

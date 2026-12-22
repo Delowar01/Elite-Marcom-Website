@@ -13,10 +13,12 @@ import threading
 import time
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from server import backup, catalogue as cat, catalogue_share as cs, config, maintenance, media
+from server import adminauth as aa
+from server import backup, catalogue as cat, catalogue_share as cs, config, content, maintenance, media
 
 from tests.backup_helpers import library_name, photo
 from tests.test_backup_restore import (NOTHING, archive, content_rows, seed_content,  # noqa: F401
@@ -24,7 +26,7 @@ from tests.test_backup_restore import (NOTHING, archive, content_rows, seed_cont
 from tests.test_backup_sets import send
 from tests.test_restore_limits import MB, peak_of, two_files, waiting
 from tests.test_restore_preserves import in_files
-from tests.test_restore_safety import TEXT
+from tests.test_restore_safety import HIDDEN, JOB, PAGE, PICTURE, TEXT
 from tests.test_share_ownership import page
 
 
@@ -163,8 +165,7 @@ def test_one_file_may_not_hold_more_than_a_whole_backup(stores, monkeypatch):
 
 def test_one_row_may_not_be_longer_than_the_longest_there_is(stores, monkeypatch):
     seed_content()
-    monkeypatch.setattr(backup, "MAX_ROW", 2 * MB)
-    refused(archive(content=[{**TEXT, "value": "x" * 5 * MB}]), match="too large")
+    refused(archive(content=[{**TEXT, "value": "x" * 2 * backup.MAX_ROW}]), match="too large")
 
 
 # ---------------- the documents ----------------
@@ -443,12 +444,21 @@ def test_a_small_upload_asks_who_sends_it_before_it_is_read(stores, path):
 def test_a_long_row_is_not_read_again_for_every_piece_of_it(monkeypatch):
     """Four bytes for a letter: thirty-two pieces for one row, each of them
     another try from the start."""
-    row = (json.dumps(["\U0001f600" * 7_000_000], ensure_ascii=False) + "\n").encode()
+    row = (json.dumps(["\U0001f600" * 4_500_000], ensure_ascii=False) + "\n").encode()
     text = backup._Json(row[n:n + MB] for n in range(0, len(row), MB))
     tried, real = [], text._read
     monkeypatch.setattr(text, "_read", lambda *a: tried.append(1) or real(*a))
-    assert len(text.value()[0]) == 7_000_000 and text.next() == ""
+    assert len(text.value()[0]) == 4_500_000 and text.next() == ""
     assert len(tried) < 9
+
+
+def spelled_out(**data) -> bytes:
+    """Four bytes for a letter that takes four, and not twelve."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", '{"version": 1}')
+        z.writestr("data.json", json.dumps({**NOTHING, **data}, ensure_ascii=False))
+    return buf.getvalue()
 
 
 def test_a_long_row_is_in_memory_a_few_times_and_not_ten(stores):
@@ -456,12 +466,9 @@ def test_a_long_row_is_in_memory_a_few_times_and_not_ten(stores):
     was kept until the row had been judged and its document read."""
     product = {"name": "a", "desc": "\U0001f600" * 9000}
     row = share_row(pdf_file="", snapshot=json.dumps({"products": [product] * 420}, ensure_ascii=False))
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("manifest.json", '{"version": 1}')
-        z.writestr("data.json", json.dumps({**NOTHING, "catalogueShares": [row]}, ensure_ascii=False))
+    blob = spelled_out(catalogueShares=[row])
     once, info = 4 * len(row["snapshot"]), {}
-    peak = peak_of(lambda: info.update(backup.restore(buf.getvalue(), "test")))
+    peak = peak_of(lambda: info.update(backup.restore(blob, "test")))
     assert info["restoredShares"] == 1 and once > 14 * MB
     assert peak < 3.8 * once
 
@@ -479,3 +486,210 @@ def test_a_large_document_and_no_room_to_read_it(stores, monkeypatch):
     with pytest.raises(backup.BackupNotNow, match="disk"):
         backup.restore(blob, "test")
     assert content_rows() == ["Kept"] and cs.listing() == []
+
+
+# ---------------- what is fine to restore and not to read afterwards ----------------
+
+def rows_of(key: str, n: int, text: str = "") -> list[dict]:
+    return [{
+        "content": lambda i: {**TEXT, "key": f"hero.k{i}", "value": text or "x"},
+        "designs": lambda i: {"page": f"page-{i}", "doc": "{}"},
+        "customPages": lambda i: {**PAGE, "slug": f"page-{i}", "description": text[:300]},
+        "jobPosts": lambda i: {**JOB, "id": f"j{i:010d}", "slug": f"job-{i}", "data": json.dumps(
+            {**json.loads(JOB["data"]), "description": f"<p>{text or 'x'}</p>"})},
+        "jobSlugs": lambda i: {"slug": f"old-{i}", "job_id": JOB["id"], "moved_at": 1},
+        "rentals": lambda i: {"id": f"rent-{i}", "name": "Chair", "category": "Seating",
+                              "description": text[:2000]},
+        "jasaniHidden": lambda i: {**HIDDEN, "product_id": str(i)},
+    }[key](i) for i in range(n)]
+
+
+@pytest.mark.parametrize("key", ["content", "designs", "customPages", "jobPosts", "jobSlugs",
+                                 "rentals", "jasaniHidden"])
+def test_a_list_has_no_more_rows_than_the_website_can_read(stores, monkeypatch, key):
+    """A hundred thousand rental items were a file of 864 KB and went back in
+    eleven seconds. The first visitor after that took the server down, and
+    again every time it started."""
+    monkeypatch.setitem(backup.MOST, key, (3, backup.MOST[key][1]))
+    more = {"jobPosts": [JOB]} if key == "jobSlugs" else {}
+    assert backup.restore(archive(**{**more, key: rows_of(key, 3)}), "test")["refused"] == 0
+    not_put_back(blob := archive(**{**more, key: rows_of(key, 4)}))
+    with pytest.raises(backup.BackupError, match="more .+ than the panel can work with"):
+        backup.inspect(blob)
+    first, second = in_files({**NOTHING, **more, key: rows_of(key, 4)[:2]}, {key: rows_of(key, 4)[2:]})
+    backup.restore(first, "test")
+    not_put_back(second)
+
+
+@pytest.mark.parametrize("key", ["content", "jobPosts", "rentals", "customPages"])
+def test_nor_more_text(stores, monkeypatch, key):
+    """Sixty-two thousand long texts were 717 KB, and publishing the end of it."""
+    monkeypatch.setitem(backup.MOST, key, (backup.MOST[key][0], 6000))
+    assert backup.restore(archive(**{key: rows_of(key, 4, "word " * 50)}), "test")["refused"] == 0
+    not_put_back(archive(**{key: rows_of(key, 40, "word " * 50)}))
+
+
+def not_put_back(blob: bytes) -> None:
+    was = in_the_database()
+    with pytest.raises(backup.BackupError, match="more .+ than the panel can work with. Nothing was"):
+        backup.restore(blob, "test")
+    assert in_the_database() == was
+    assert not [*config.RUNTIME_DIR.glob(".restoring-*")]
+
+
+def in_the_database() -> dict:
+    conn = aa._connect()
+    return {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t}")]
+            for t in ("content", "designs", "custom_pages", "job_posts", "job_slugs", "jasani_hidden",
+                      "catalogue_shares")} | {"rentals": content.rentals_load()[0]}
+
+
+def test_a_backup_nobody_could_restore_is_not_made_and_says_why(stores, monkeypatch):
+    backup.restore(archive(rentals=rows_of("rentals", 4)), "test")
+    monkeypatch.setitem(backup.MOST, "rentals", (3, 10 ** 9))
+    with pytest.raises(backup.BackupError, match="too large.+rental items"):
+        backup.create_set()
+    assert not backup.made()
+
+
+def test_a_real_website_is_nowhere_near_that():
+    rentals = json.loads((config.BASE_DIR / "server/data/rental-inventory.json").read_text("utf-8"))
+    rentals = rentals if isinstance(rentals, list) else rentals["products"]
+    assert backup.MOST["rentals"][0] > 100 * len(rentals)
+    assert backup.MOST["content"][0] > 100 * len(content.PAGES)
+    assert backup.MOST["jobPosts"][0] >= 500 and set(backup.MOST) <= {*backup._LISTS}
+
+
+def test_a_restore_does_not_read_every_vacancy_to_begin(stores, monkeypatch):
+    """Thirteen thousand of them were in the way of the backup that would
+    have put it right."""
+    from server import jobs
+
+    backup.restore(archive(jobPosts=[JOB]), "test")
+    monkeypatch.setattr(jobs, "all_jobs", lambda: pytest.fail("reads every one of them"))
+    info = backup.restore(archive(jobSlugs=[{"slug": "old", "job_id": JOB["id"], "moved_at": 1}]), "test")
+    assert info["refused"] == 0
+    assert backup.create_set()["counts"]["jobSlugs" if "jobSlugs" in backup._COUNTED else "jobPosts"] == 1
+
+
+def test_the_search_for_pictures_still_shown_remembers_only_ours(stores):
+    """Six million names were in the texts of one file, and the library had
+    one picture to look for."""
+    media.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    (media.MEDIA_DIR / PICTURE["file"]).write_bytes(photo(100))
+    backup.restore(archive(media=[PICTURE]), "test")
+    many = [{**TEXT, "key": f"hero.k{n}", "value": "".join(f"/media/{n * 1000 + m:x} " for m in range(230))}
+            for n in range(1500)]
+    many[7]["value"] = "/media/" + PICTURE["file"]
+    blob = archive(content=many)
+    with aa._lock:
+        aa._connect().executemany("INSERT INTO content VALUES (?,?,?,?,1,'x')", [
+            (r["page"], r["key"], r["lang"], r["value"]) for r in many])
+        aa._connect().commit()
+    found: list = []
+    assert peak_of(lambda: found.append(media.shown(aa._connect(), {PICTURE["file"], "other.webp"}))) < 2 * MB
+    assert found == [{PICTURE["file"]}]
+    backup.restore(blob, "test")
+    assert [m["file"] for m in media.library_list()] == [PICTURE["file"]]
+
+
+# ---------------- several of them at once ----------------
+
+def test_many_small_texts_are_as_much_as_many_values(stores):
+    """Half a million names with a text each, none of it counted because all of
+    it was inside a string."""
+    seed_content()
+    row = {**TEXT, "more": {f"\U0001f600{n:x}": "\U0001f600" for n in range(150_000)}}
+    assert peak_of(lambda: refused(archive(content=[row]), "too large")) < 60 * MB
+
+
+def test_one_row_is_gone_before_the_next_is_read(stores):
+    big = {**TEXT, "more": [[]] * 100_000}
+    one = peak_of(lambda: backup.restore(archive(content=[big]), "test"))
+    three = peak_of(lambda: backup.restore(archive(content=[big, {**big, "key": "a"}, {**big, "key": "b"}]), "test"))
+    assert three < 1.3 * one
+
+
+@pytest.mark.parametrize("name", ["media/a\0" + "\U0001f600" * 40, "media/" + "a" * 400])
+def test_a_name_is_a_name(stores, name):
+    """Everything after a NUL is kept twice and shown to nobody."""
+    seed_content()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("manifest.json", '{"version": 1}')
+        z.writestr("data.json", json.dumps(NOTHING))
+        info = zipfile.ZipInfo("x")
+        info.filename = name
+        z.writestr(info, b"x")
+    refused(buf.getvalue(), "valid")
+
+
+def test_a_file_has_no_more_lists_than_that(stores):
+    seed_content()
+    refused(archive(**{f"l{n}": [] for n in range(200)}), "valid")
+
+
+def test_opened_catalogues_are_remembered_by_their_size(stores):
+    """Eleven links to catalogues of thirty megabytes each, and the server was
+    gone after the fourth."""
+    def catalogue(n: int, size: int) -> dict:
+        text = json.dumps({"products": [{"name": "a", "desc": "\U0001f600" * 5000}] * size},
+                          ensure_ascii=False)
+        return share_row(id=n, token_hash=cs.hash_token(f"T{n}"), pdf_file="", snapshot=text)
+
+    assert backup.restore(spelled_out(catalogueShares=[
+        catalogue(n, 500 if n < 5 else 1) for n in range(1, 12)]), "test")["refused"] == 0
+    cs._SNAPSHOTS.clear()
+    for n in range(1, 12):
+        row, _ = cs.resolve(f"T{n}")
+        assert cs.snapshot_of(row)["products"]
+        kept = sum(entry[2] for entry in cs._SNAPSHOTS.values())
+        assert kept <= cs._SNAPSHOT_BYTES or len(cs._SNAPSHOTS) == 1
+        assert row["token_hash"] in cs._SNAPSHOTS, "the one that was opened last"
+    assert len(cs._SNAPSHOTS) == cs._SNAPSHOT_MAX, "small ones as many as before"
+
+
+def test_one_thread_reads_them_whoever_opens_them(stores, monkeypatch):
+    """Each thread keeps some of the memory it has worked in. Eleven visitors
+    who opened the heaviest eleven together were eleven threads."""
+    backup.restore(archive(catalogueShares=[
+        share_row(id=n, token_hash=cs.hash_token(f"T{n}"), pdf_file="",
+                  snapshot='{"products": [{"name": "Bottle"}]}') for n in range(1, 9)]), "test")
+    readers, real = set(), cs._parse_snapshot
+    monkeypatch.setattr(cs, "_parse_snapshot", lambda raw: readers.add(threading.get_ident()) or real(raw))
+    cs._SNAPSHOTS.clear()
+    rows = [cs.resolve(f"T{n}")[0] for n in range(1, 9)]
+    with ThreadPoolExecutor(8) as visitors:
+        found = list(visitors.map(cs.index_payload, rows))
+    assert len(found) == 8 and all(f["items"] for f in found)
+    assert len(readers) == 1 and threading.get_ident() not in readers
+
+
+@pytest.mark.parametrize("more,whole", [
+    ({"name": "n" * 3000}, True), ({"name": "n" * 5000}, False), ({"cats": ["c" * 500] * 10}, False),
+    ({"code": "1" * 5000}, False), ({"stockText": "1" * 5000}, False), ({"desc": "d" * 9000}, True)])
+def test_the_first_page_of_a_catalogue_is_a_short_one(stores, more, whole):
+    """Everybody who opens the link is sent the name and the categories of all
+    five hundred at once."""
+    row = share_row(pdf_file="", snapshot=json.dumps({"products": [{"name": "a", **more}]}))
+    info = backup.restore(archive(catalogueShares=[row]), "test")
+    assert info["restoredShares"] == whole and info["refused"] == (not whole)
+
+
+def test_only_as_many_files_as_a_form_has(stores):
+    c, head = signed_in()
+    blob = archive(content=[])
+    for path, most in (("/api/admin/backup/inspect", 1), ("/api/admin/rentals/import/validate", 2)):
+        files = [("file", (f"{n}.zip", blob, "application/zip")) for n in range(most + 1)]
+        assert c.post(path, headers=head, files=files).status_code == 400
+
+
+@pytest.mark.parametrize("what", ["pictures", "text"])
+def test_what_is_too_much_is_not_written_first(stores, monkeypatch, what):
+    seed_content()
+    media.MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    (media.MEDIA_DIR / PICTURE["file"]).write_bytes(photo(5000))
+    monkeypatch.setattr(backup, "MAX_SET_BYTES" if what == "pictures" else "MAX_SET_DATA_BYTES", 40)
+    monkeypatch.setattr(backup._Part, "add", lambda *a: pytest.fail("written all the same"))
+    with pytest.raises(backup.BackupError, match="too large"):
+        backup.create_set()

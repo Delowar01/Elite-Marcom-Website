@@ -42,8 +42,12 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 from . import catalogue as cat
 from . import config, maintenance
@@ -705,12 +709,17 @@ def count_view(share_id: int) -> None:
 #: cache in front of one SQLite row, not a second copy of the store.
 #: by the link's hash and not by the share's number: a restore can put another
 #: client's catalogue under a number this process still remembers
-_SNAPSHOTS: dict[str, tuple[float, dict]] = {}
+#: (when, the catalogue, how much text it came from)
+_SNAPSHOTS: dict[str, tuple[float, dict, int]] = {}
 _SNAPSHOT_MAX = 8
+#: and no more than this of them together. The longest the panel makes is four
+#: MB, and the longest a restore takes is twenty
+_SNAPSHOT_BYTES = 24 * 1024 * 1024
 _SNAPSHOT_TTL_S = 300.0
 #: one at a time: a long catalogue takes a moment to read, and everybody who
-#: opens a new link at once would otherwise read it for themselves
-_reading = threading.Lock()
+#: opens a new link at once would otherwise read it for themselves. And always
+#: the same thread: each keeps some of the memory it has worked in
+_reader = ThreadPoolExecutor(1, thread_name_prefix="catalogue")
 
 
 def _forget(row) -> None:
@@ -734,13 +743,19 @@ def snapshot_of(row: dict) -> dict:
             hit = _SNAPSHOTS.get(link)
             return hit[1] if hit and time.time() - hit[0] < _SNAPSHOT_TTL_S else None
 
-        if (data := remembered()) is not None:
-            return data
-        with _reading:
+        def read() -> dict:
             if (data := remembered()) is None:
-                data = _parse_snapshot(_stored_snapshot(share_id, link))
-                _keep(_SNAPSHOTS, _SNAPSHOT_MAX, link, data)
-        return data
+                raw = _stored_snapshot(share_id, link)
+                data, size = _parse_snapshot(raw), sys.getsizeof(raw)
+                room = _SNAPSHOT_BYTES - size
+                for old in list(_SNAPSHOTS):      # the oldest first
+                    if sum(entry[2] for entry in list(_SNAPSHOTS.values())) > room:
+                        _SNAPSHOTS.pop(old, None)
+                _keep(_SNAPSHOTS, _SNAPSHOT_MAX, link, data, size)
+            return data
+
+        data = remembered()
+        return _reader.submit(read).result() if data is None else data
     return _parse_snapshot(raw)
 
 
@@ -749,16 +764,16 @@ def _stored_snapshot(share_id: int, link: str) -> str:
     have given the number to another client."""
     from . import adminauth as aa
 
-    got = aa._connect().execute(
-        "SELECT snapshot FROM catalogue_shares WHERE id=? AND token_hash=?",
-        (share_id, link)).fetchone()
-    return got["snapshot"] if got else ""
+    with closing(sqlite3.connect(str(aa._DB_PATH))) as db:
+        got = db.execute("SELECT snapshot FROM catalogue_shares WHERE id=? AND token_hash=?",
+                         (share_id, link)).fetchone()
+    return got[0] if got else ""
 
 
-def _keep(memory: dict, most: int, link: str, value) -> None:
+def _keep(memory: dict, most: int, link: str, *value) -> None:
     for oldest in list(memory)[:max(0, len(memory) - most + 1)]:
         memory.pop(oldest, None)
-    memory[link] = (time.time(), value)
+    memory[link] = (time.time(), *value)
 
 
 def _pictures_in(raw) -> set[str]:
@@ -775,6 +790,9 @@ def _pictures_in(raw) -> set[str]:
 #: rest is room for what an older version wrote. The page is made of them for
 #: whoever opens the link, so they are not as long as a file can make them
 MAX_TEXT = 10_000
+#: and what one product has on the first page, which everybody who opens the
+#: link is sent for all of them at once: 1,500 at most today
+MAX_LISTED = 4_000
 
 
 def _snapshot_ok(data) -> bool:
@@ -812,6 +830,8 @@ def _snapshot_ok(data) -> bool:
                 and all(text(p.get(k)) for k in ("name", "code", "desc", "stockState",
                                                  "stockLabel", "stockFigure", "stockText"))
                 and texts(p.get("cats")) and texts(p.get("img"))
+                and sum(map(len, (p.get("name") or "", p.get("code") or "", p.get("stockText") or "",
+                                  *(p.get("cats") or [])))) <= MAX_LISTED
                 and all(map(_HASH_RE.fullmatch, p.get("img") or []))
                 and number(p.get("qty")) and isinstance(p.get("known"), (bool, type(None)))
                 and few(p.get("specs") or []) and all(map(spec, p.get("specs") or [])))

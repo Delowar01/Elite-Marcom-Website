@@ -196,17 +196,22 @@ def _media_refs(blob: str) -> set[str]:
     return set(_MEDIA_REF_RE.findall(blob or ""))
 
 
-def shown(conn) -> set[str]:
-    """Every library file that anything stored names."""
+def shown(conn, files) -> set[str]:
+    """Which of these library files anything stored names. Only these are
+    remembered: a text can name more of them than there are."""
     from . import content as ct
 
     found: set[str] = set()
+
+    def look(blob: str) -> None:
+        found.update(m[1] for m in _MEDIA_REF_RE.finditer(blob) if m[1] in files)
+
     for table, column in (("collection_items", "data"), ("designs", "doc"), ("content", "value"),
                           ("job_posts", "data"), ("settings", "value")):
         for row in conn.execute(f"SELECT {column} FROM {table} WHERE {column} LIKE '%/media/%'"):
-            found |= _media_refs(row[0])
+            look(row[0])
     for item in ct.rentals_load()[0]:
-        found |= _media_refs(json.dumps(item))
+        look(json.dumps(item))
     return found
 
 

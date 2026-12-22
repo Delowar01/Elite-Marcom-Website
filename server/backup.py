@@ -113,9 +113,11 @@ MAX_INDEX = 16 * MB
 
 # What may be in memory at one time.
 #: one row, in characters. The longest there is is a shared catalogue of five
-#: hundred products with every field full, about three million. Of that, what
-#: is not inside a string has a limit too: `MAX_STRUCTURE`
-MAX_ROW = 8 * 1024 * 1024
+#: hundred products with every field full, 2.2 million. How many values there
+#: may be in it is another limit: `MAX_STRUCTURE`
+MAX_ROW = 5 * 1024 * 1024
+#: the name of a file in the archive
+MAX_PATH = 300
 #: the name of a list, every one of which is remembered. Ours are 15 at most
 MAX_NAME = 60
 #: what a file says about itself, which is kept for each file of a backup.
@@ -230,7 +232,7 @@ def _one_moment():
     from . import adminauth as aa
     from . import jobs
 
-    jobs.all_jobs()                           # makes sure the table is there
+    jobs.ensure()
     db = sqlite3.connect(str(aa._DB_PATH), isolation_level=None)
     try:
         db.row_factory = sqlite3.Row
@@ -477,6 +479,8 @@ def _finish_set(folder: Path) -> dict:
         loaded = _open_set(paths)
         # and in half the time, because the day it is needed may be a slow one
         manifest["refused"] = _Plan(loaded, "", most=MAX_WORK_S / 2).refused
+    except BackupTooMany as exc:
+        raise BackupError(f"{_TOO_MUCH} It has more {exc.name} than the panel can work with.")
     except BackupTooLarge:
         raise BackupError(_TOO_MUCH)
     finally:
@@ -579,6 +583,33 @@ def _complete(lists) -> None:
     missing = [name for key, name in _ALWAYS.items() if key not in lists]
     if missing:
         raise BackupError(_INCOMPLETE.format(" or ".join(missing)))
+
+
+#: The panel and the website read these from end to end, some of them for every
+#: visitor, so a backup that is fine to restore can be too much a minute later,
+#: and again whenever the server starts. {list: (rows, bytes of text)}, many
+#: times what a website has; a list that is not here is short by itself, or is
+#: only ever read a row at a time.
+MOST = {
+    "content": (20_000, 10 * MB),
+    "designs": (1_000, 10 * MB),
+    "collections": (5_000, 10 * MB),
+    "customPages": (500, MB),
+    "jobPosts": (1_000, 10 * MB),
+    "jobSlugs": (5_000, MB),
+    "jasaniHidden": (50_000, 20 * MB),
+    "media": (20_000, 20 * MB),
+    "rentals": (10_000, 10 * MB),
+}
+
+
+class BackupTooMany(BackupTooLarge):
+    """More of one thing than the panel can work with afterwards."""
+
+    def __init__(self, key: str):
+        self.name = {**_ALWAYS, **_LATER}[key]
+        super().__init__(f"That backup has more {self.name} than the panel can work with. "
+                         "Nothing was changed.")
 
 
 def _untouched(lists) -> dict[str, str]:
@@ -740,6 +771,7 @@ def _rows(z: zipfile.ZipFile):
                         if key in _LISTS and not isinstance(row, dict):
                             raise ValueError("not a row")
                         yield key, row
+                        row = None            # gone before the next is read
                         rows += 1
                         if rows > MAX_SET_ROWS:
                             raise BackupTooLarge
@@ -803,8 +835,10 @@ def _load(source, known: bool = False) -> tuple[_Archive, dict, dict[str, int]]:
                 or sum(m.file_size for m in members) > MAX_EXPANDED_BYTES):
             raise BackupTooLarge
         # a file is read by its name: a name that is there fifty thousand times
-        # is the one large file fifty thousand times
-        if len(set(z.namelist())) < len(members):
+        # is the one large file fifty thousand times. And what comes after a
+        # NUL is part of no name, but it is kept
+        if (len(set(z.namelist())) < len(members)
+                or any("\0" in m.orig_filename or len(m.filename) > MAX_PATH for m in members)):
             raise BackupError(_NOT_OURS)
         # what this panel writes, and what `_unpacked` can hold to its size:
         # the others unpack a whole block before they can be stopped
@@ -824,6 +858,9 @@ def _load(source, known: bool = False) -> tuple[_Archive, dict, dict[str, int]]:
                 raise BackupError(_DAMAGED)
             for key, row in _rows(z):
                 counts[key] = 0 if row is _HERE else counts[key] + 1
+                row = None                    # see `_rows`
+                if key in MOST and counts[key] > MOST[key][0]:
+                    raise BackupTooMany(key)
             if part is None:
                 _complete(counts)
         return z, manifest, counts
@@ -1160,8 +1197,8 @@ class _Plan:
 
     def __init__(self, loaded: list, by: str, stage: _Stage | None = None,
                  most: float | None = None):
+        from . import adminauth as aa
         from . import catalogue_share as share_mod
-        from . import jobs
 
         self.stage = stage
         self.now, self.who = int(time.time()), by[:200]
@@ -1169,6 +1206,7 @@ class _Plan:
         self.counts: dict[str, int] = {}
         self.refused = 0
         self._kept: dict[str, set] = {key: set() for key in _LISTS}
+        self._size: dict[str, int] = {}
         self._in_list: dict[str, int] = {}
         self._vacancies: set[str] = set()
         self._addresses: set[str] = set()         # and what each is called on the website
@@ -1186,13 +1224,16 @@ class _Plan:
                         in_time()
                         self.counts[key] += 1
                         self._judge(key, row)
+                        row = None                # see `_rows`
+                    if key in MOST and self.counts[key] > MOST[key][0]:
+                        raise BackupTooMany(key)
                 if sum(self.counts.values()) > MAX_SET_ROWS:
                     raise BackupTooLarge
             _complete(self.counts)
             if "jobPosts" not in self.counts:
-                here = jobs.all_jobs()
-                self._vacancies = {j["id"] for j in here}
-                self._addresses = {j["slug"] for j in here}
+                for j in aa._connect().execute("SELECT id, slug FROM job_posts"):
+                    self._vacancies.add(j["id"])
+                    self._addresses.add(j["slug"])
             for slug, job, at in self._moved:     # the vacancies may have come last
                 if job in self._vacancies and slug not in self._addresses:
                     self._keep("jobSlugs", slug, (slug, job, at))
@@ -1212,6 +1253,11 @@ class _Plan:
         if any(isinstance(v, int) and not -2 ** 63 <= v < 2 ** 63
                for v in (row.values() if isinstance(row, dict) else row)):
             raise OverflowError(key)
+        if key in MOST:
+            self._size[key] = self._size.get(key, 0) + len(
+                json.dumps(row, ensure_ascii=False).encode("utf-8"))
+            if self._size[key] > MOST[key][1]:
+                raise BackupTooMany(key)
         if self.stage is not None:
             self.stage.add(key, row)
 
@@ -1575,7 +1621,7 @@ def _write_rows(conn, plan: _Plan, stage: _Stage) -> None:
     if library:
         # every backup lists the library, and not everything that shows a
         # picture from it: what was left alone keeps its picture's entry too
-        still = media.shown(conn)
+        still = media.shown(conn, library)
         conn.executemany(_WRITE["media"][1], [
             row for file, row in library.items()
             if file in still and (media.MEDIA_DIR / file).is_file()])
@@ -1587,7 +1633,7 @@ def _apply(loaded: list, by: str) -> _Plan:
     from . import adminauth as aa
     from . import content, jobs
 
-    jobs.all_jobs()                               # makes sure the table is there
+    jobs.ensure()
     # everything is written beside what it replaces first, and the text is then
     # written to the database, which writes it down twice
     _check_room(sum(m.file_size for z, _, _ in loaded for m in z.infolist())

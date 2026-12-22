@@ -1288,9 +1288,10 @@ documentation). Non-negotiable rules from it:
     worst file anybody has made so far, 409 MB.
   - **A few kilobytes can be made to take all of it**, so whatever is kept or
     looked through has a limit of its own: a row (`MAX_ROW`), the name of a
-    list, what a file says about itself (`_manifest`, which keeps the fields we
+    list or a file, what a file says about itself (`_manifest`, which keeps the fields we
     read and no others), the lists of what each file holds (`MAX_INDEX`, all
-    files together), one text of a snapshot (`catalogue_share.MAX_TEXT`), a
+    files together), one text of a snapshot (`catalogue_share.MAX_TEXT`), what
+    its first page has of a product (`MAX_LISTED`), a
     document (`_at_hand` reads a large one from the disk). JSON is measured by
     its values, which take the memory, and not by its length: read the JSON
     inside a row with `security.json_loads`, never `json.loads`. A name may be
@@ -1305,6 +1306,14 @@ documentation). Non-negotiable rules from it:
     (`LARGE_UPLOAD_PATHS`, `admin_api.may_send`), and its form is read by
     `_uploaded`, never declared as `File(...)`, which takes it all in first.
     `tests/test_restore_hostile.py` has one of each.
+  - **What was restored is read afterwards**, by the website, by publishing and
+    by the next backup, and mostly from end to end. So a list has a limit too
+    (`backup.MOST`, rows and bytes, many times what a website has), and a
+    backup over it is refused, or not made, by the name of the list. A list
+    that something new reads whole needs an entry. Opened catalogues are kept
+    by their size (`_SNAPSHOT_BYTES`), and read by one thread, whoever asks:
+    each thread keeps some of the memory it has worked in, and eleven visitors
+    at once were eleven threads.
   - **Nothing in it is trusted** — not a member name and not a row. `_load`
     checks the size, the expanded size, the checksums and the shape;
     `_plan_files` gives every member a place through `_under` (or refuses it)

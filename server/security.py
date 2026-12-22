@@ -33,16 +33,17 @@ def inside(base: Path, path: Path) -> bool:
 
 
 def json_structure(text: str) -> int:
-    """How much of a JSON text is not inside a string, which is what decides
-    the room its values take once it is read. In a few passes over the text and
-    no parsing, so it can be asked first."""
-    return len(re.sub(r'"[^"]*"?', "", text.replace("\\\\", "").replace('\\"', "")))
+    """How much of a JSON text is not inside a string, and four more for every
+    string there is: what decides the room its values take once it is read. In
+    a few passes over the text and no parsing, so it can be asked first."""
+    rest, texts = re.subn(r'"[^"]*"?', "", text.replace("\\\\", "").replace('\\"', ""))
+    return len(rest) + 4 * texts
 
 
-#: what of a JSON text may be anything but text. A list of two million empty
-#: objects is eight MB to read and two hundred to hold; five hundred products
-#: with every field full come to about 150,000
-MAX_STRUCTURE = 1_000_000
+#: the most of that. A list of two million empty objects, or of half a million
+#: names, is a few MB to read and hundreds to hold; five hundred products with
+#: every field full come to 165,000, and a page with every style set to 300,000
+MAX_STRUCTURE = 500_000
 
 
 def json_loads(raw: str):
