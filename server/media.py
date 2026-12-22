@@ -285,18 +285,20 @@ def library_usage() -> dict[str, list[dict]]:
     """Where each library image is placed: file name -> list of places.
 
     Found by looking for the image's own address inside the places an address
-    can be stored — collection items, page designs, the keyed content model
-    and the rental inventory — rather than by walking a list of known fields.
+    can be stored — collection items, page designs, the keyed content model,
+    the vacancies and the rental inventory — rather than by walking a list of
+    known fields.
     A schema that gains an image field later is therefore covered without
     anybody remembering to come back here.
 
     Each place carries two links because they answer different questions:
-    `href` is the live page, for "show me where this appears", and
-    `adminHref` is the screen that owns it, for "let me change it".
+    `href` is the live page, for "show me where this appears" (empty for a
+    vacancy that has none), and `adminHref` is the screen that owns it, for "let me change it".
     """
     from . import adminauth as aa
     from . import collections as co
     from . import content as ct
+    from . import jobs
 
     known = {r["file"] for r in aa._connect().execute("SELECT file FROM media")}
     if not known:
@@ -305,11 +307,11 @@ def library_usage() -> dict[str, list[dict]]:
     labels = {page: cfg.get("label") or page for page, cfg in ct.all_pages().items()}
     labels.update({co.HEADER: "Header", co.FOOTER: "Footer"})
 
-    def add(files: set[str], page: str, what: str, admin_href: str) -> None:
+    def add(files: set[str], page: str, what: str, admin_href: str, href: str | None = None) -> None:
         for f in files & known:
             rows = out.setdefault(f, [])
             place = {"page": page, "pageLabel": labels.get(page, page), "what": what,
-                     "href": _public_href(page), "adminHref": admin_href}
+                     "href": _public_href(page) if href is None else href, "adminHref": admin_href}
             if not any(r["what"] == what and r["page"] == page for r in rows):
                 rows.append(place)
 
@@ -325,6 +327,9 @@ def library_usage() -> dict[str, list[dict]]:
     for row in conn.execute("SELECT page, key, value FROM content"):
         add(_media_refs(row["value"]), row["page"], f"Text — {row['key']}",
             f"#pages/{row['page']}")
+    for job in jobs.all_jobs():
+        add(_media_refs(json.dumps(job)), "careers", f"Job post — {job.get('title') or job['id']}",
+            f"#jobs/{job['id']}", f"/careers/{job['slug']}" if jobs.visible_on_site(job) else "")
     try:
         products, _ = ct.rentals_load()
     except Exception:

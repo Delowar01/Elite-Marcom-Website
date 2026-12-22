@@ -1165,10 +1165,13 @@ documentation). Non-negotiable rules from it:
 - **A picture in the Media library knows where it hangs.**
   `media.library_usage()` finds a file by looking for its own `/media/<name>`
   address inside the stores that can hold one — `collection_items`, `designs`,
-  `content` and the rental inventory — rather than by a list of known fields,
-  so a schema that gains an image field later is covered without anyone coming
-  back. Each hit carries `href` (the live page, for "show me") and `adminHref`
-  (the screen that owns it, for "let me change it"). `library_delete` refuses
+  `content`, the vacancies and the rental inventory — rather than by a list of
+  known fields, so a schema that gains an image field later is covered without
+  anyone coming back. A new **store** is not: add it there and in
+  `media.shown`, which answers the same for a restore. Each hit carries `href`
+  (the live page, for "show me"; empty for a vacancy that is not published)
+  and `adminHref` (the screen that owns it, for "let me change it").
+  `library_delete` refuses
   an image that is still placed: the file would go, the page would keep
   pointing at it, and a broken picture on the live site is how you would find
   out. `_usage_index` answers the same question for shipped `assets/` artwork

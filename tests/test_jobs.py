@@ -578,6 +578,42 @@ def test_a_duplicate_keeps_the_picture_and_its_alt_text():
         client.post(f"/api/admin/jobs/{x['id']}/delete", headers=csrf())
 
 
+def test_a_picture_a_job_shows_cannot_be_deleted_from_the_library():
+    from server import media
+
+    url = _upload("kept.png", _png("green"))
+    file = url.rsplit("/", 1)[1]
+    listed = lambda: client.get("/api/admin/media").json()
+    library = {m["file"]: m["id"] for m in listed()["library"]}
+    delete = lambda: client.post(f"/api/admin/media/{library[file]}/delete", headers=csrf())
+    assert not listed()["placed"].get(file), "nothing shows it yet"
+
+    live = make({"title": "Rigger", "location": "Riyadh, Saudi Arabia", "featuredImage": url}, status="published")
+    draft = make({"title": "Welder", "location": "Riyadh, Saudi Arabia", "featuredImage": url})
+    places = {p["what"]: p for p in listed()["placed"][file]}
+    assert places["Job post — Rigger"] == {
+        "page": "careers", "pageLabel": "Careers", "what": "Job post — Rigger",
+        "href": f"/careers/{live['slug']}", "adminHref": f"#jobs/{live['id']}"}
+    # a draft has no page yet: it is named, and there is nowhere to send anybody
+    assert places["Job post — Welder"]["href"] == ""
+    assert places["Job post — Welder"]["adminHref"] == f"#jobs/{draft['id']}"
+    refused = delete()
+    assert refused.status_code == 400 and "Job post — Rigger" in refused.json()["detail"]
+    assert client.get(url).status_code == 200
+
+    # nor when the draft alone has it, written before the picture got its name
+    client.post(f"/api/admin/jobs/{live['id']}/delete", headers=csrf())
+    conn = aa._connect()
+    data = json.loads(conn.execute("SELECT data FROM job_posts WHERE id=?", (draft["id"],)).fetchone()["data"])
+    data["poster"] = data.pop("featuredImage")
+    conn.execute("UPDATE job_posts SET data=? WHERE id=?", (json.dumps(data), draft["id"])); conn.commit()
+    assert [p["what"] for p in media.library_usage()[file]] == ["Job post — Welder"]
+    assert delete().status_code == 400
+
+    client.post(f"/api/admin/jobs/{draft['id']}/delete", headers=csrf())
+    assert delete().status_code == 200 and client.get(url).status_code == 404
+
+
 def test_the_picture_follows_the_job_through_every_state():
     url = _upload("life.png")
     j = make({"title": "Host", "location": "Riyadh, Saudi Arabia", "featuredImage": url,
