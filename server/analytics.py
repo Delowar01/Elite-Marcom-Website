@@ -224,6 +224,24 @@ def parse_range(start: str = "", end: str = "", days: int = 30) -> tuple[str, st
     return s, e, days
 
 
+def _our_words(rows: list[dict]) -> list[dict]:
+    """Rows named after a product, as the site names it today. An event keeps
+    the name the page showed at the time, and that used to say who supplies
+    it; two spellings of one product are one row."""
+    from .jasani import without_supplier_name
+
+    out: dict[str, dict] = {}
+    for row in rows:
+        label = without_supplier_name(row["label"])
+        if label in out:
+            for key, value in row.items():
+                if key != "label":
+                    out[label][key] += value
+        elif label:
+            out[label] = {**row, "label": label}
+    return sorted(out.values(), key=lambda r: -r.get("count", r.get("views", 0)))
+
+
 def summary(days: int = 30, start: str = "", end: str = "") -> dict:
     start, end, days = parse_range(start, end, days)
     span = timedelta(days=days)
@@ -326,6 +344,7 @@ def summary(days: int = 30, start: str = "", end: str = "") -> dict:
         " FROM events WHERE day BETWEEN ? AND ? AND meta<>''"
         " AND kind IN ('product_view','add_to_request')"
         " GROUP BY meta HAVING views > 0 ORDER BY views DESC LIMIT 10", (start, end))
+    products, product_flow = _our_words(products), _our_words(product_flow)
     for row in product_flow:
         row["rate"] = round(row["adds"] / row["views"] * 100, 1) if row["views"] else 0.0
     manuals = _rows(
@@ -336,6 +355,7 @@ def summary(days: int = 30, start: str = "", end: str = "") -> dict:
         "SELECT meta AS label, COUNT(*) AS count FROM events"
         " WHERE kind='add_to_request' AND day BETWEEN ? AND ? AND meta<>''"
         " GROUP BY meta ORDER BY count DESC LIMIT 8", (start, end))
+    filters, manuals, add_to_request = map(_our_words, (filters, manuals, add_to_request))
 
     manual_downloads = funnel_counts.get("manual_download", 0)
     form_errors = _one("SELECT COUNT(*) AS c FROM events WHERE kind='form_error'"

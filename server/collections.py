@@ -155,6 +155,10 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}$")
 _ITEM_ID_RE = re.compile(r"[\w-]{1,40}")
 
 
+def _limit(field: dict) -> int:
+    return min(int(field.get("max") or 300), MAX_FIELD)
+
+
 def clean_value(field: dict, value) -> str:
     """One field, validated by type. Raises CollectionError with a sentence an
     admin can act on — never a stack trace and never a silently dropped edit."""
@@ -166,7 +170,7 @@ def clean_value(field: dict, value) -> str:
         text = re.sub(r"[ \t]+", " ", text)
     else:
         text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
-    limit = min(int(field.get("max") or 300), MAX_FIELD)
+    limit = _limit(field)
     if len(text) > limit:
         raise CollectionError(f"{field['label']} is longer than {limit} characters.")
     if field.get("required") and not text:
@@ -1109,12 +1113,15 @@ def _materialised(name: str) -> list[dict]:
     return rows
 
 
-def _clean_values(name: str, values: dict) -> dict:
+def _clean_values(name: str, values: dict, stored: bool = False) -> dict:
     spec = schema(name)
     if not isinstance(values, dict):
         raise CollectionError("Send the item's fields as an object.")
     out = {}
     for field in spec["fields"]:
+        if stored and field["key"] == spec.get("titleField"):
+            # a copy made before the title kept to its own limit
+            field = {**field, "max": max(_limit(field), 300)}
         out[field["key"]] = clean_value(field, values.get(field["key"], ""))
     for key in spec.get("carry", ()):
         out[key] = re.sub(r"[^0-9]", "", str(values.get(key) or ""))[:6]
@@ -1160,12 +1167,13 @@ def duplicate_item(name: str, item_id: str, by: str) -> dict:
         if row["id"] == item_id:
             values = dict(row["values"])
             title = spec.get("titleField")
-            if title and values.get(title):
-                values[title] = f"{values[title]} (copy)"[:300]
-            # an anchor is an address; two items must never share one
             for field in spec["fields"]:
-                if field["type"] == "slug" and values.get(field["key"]):
-                    values[field["key"]] = f"{values[field['key']]}-copy"[:60]
+                key, room = field["key"], _limit(field)
+                if key == title and values.get(key):
+                    values[key] = values[key][:room - 7].rstrip() + " (copy)"
+                # an anchor is an address; two items must never share one
+                elif field["type"] == "slug" and values.get(key):
+                    values[key] = values[key][:room - 5].rstrip("-") + "-copy"
             copy = {"id": _next_id(rows), "hidden": row["hidden"], "shipped": False,
                     "values": values}
             rows.insert(i + 1, copy)
@@ -1243,7 +1251,7 @@ def restored_row(row: dict) -> tuple | None:
     if name not in SCHEMAS or not isinstance(item_id, str) or not _ITEM_ID_RE.fullmatch(item_id):
         return None
     try:
-        values = _clean_values(name, json.loads(row.get("data") or "{}"))
+        values = _clean_values(name, json.loads(row.get("data") or "{}"), stored=True)
     except (CollectionError, TypeError, ValueError, RecursionError):
         return None
     return (name, item_id, int(row.get("position") or 0), 1 if row.get("hidden") else 0,

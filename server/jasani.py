@@ -978,7 +978,7 @@ def _unname_areas(areas: list[dict]) -> list[dict]:
     for a in areas:
         a["name"] = without_supplier_name(a.get("name") or "")
         a["methods"] = [m for m in map(without_supplier_name, a.get("methods") or []) if m]
-    return areas
+    return [a for a in areas if a["name"] or a["methods"] or a.get("image")]
 
 
 def unname_request(payload: dict) -> dict:
@@ -2323,7 +2323,7 @@ async def get_branding_areas(market: str, product_id: str) -> list[dict]:
         }
         if entry["name"] or entry["methods"] or entry["image"]:
             areas.append(entry)
-    _unname_areas(areas)
+    areas = _unname_areas(areas)
     with_images = sum(1 for a in areas if a["image"])
     print(f"[jasani] {market} branding {product_id}: {len(areas)} areas, "
           f"{with_images} with artwork, {dropped_images} unreadable", flush=True)

@@ -92,11 +92,13 @@ documentation). Non-negotiable rules from it:
   share made earlier is cleaned as it is read, its title included, and so are
   printing areas and methods (`_unname_areas`) and what the supplier wrote in
   a stored request (`unname_request`: the product's name and the printing
-  choice, never the customer's own words). `tests/test_supplier_name.py` reads
-  every surface. **Left alone on purpose**: product codes; a PDF already made
-  for a share, which is frozen; and the supplier's own printing manual when it
-  is what we pass on. Neither document may be altered without the owner's
-  approval. Still supplier-hosted: the picture addresses.
+  choice, never the customer's own words) and the product names in Site
+  Insights (`analytics._our_words`). `tests/test_supplier_name.py` covers the
+  surfaces known to carry it; add one there when you add one. **Left alone on
+  purpose**: product codes; what a visitor typed into the catalogue search; a
+  PDF already made for a share, which is frozen; and the supplier's own
+  printing manual when it is what we pass on. Neither document may be altered
+  without the owner's approval. Still supplier-hosted: the picture addresses.
 - **Internal-only supplier fields.** `blocked_qty` and `list_price` are
   captured but never ride on a product: the stock and price merges park them
   under `_INT_KEY`, and `_write_cache` — the single choke point that
@@ -806,16 +808,22 @@ documentation). Non-negotiable rules from it:
     of this, and leaves the table alone** — that is not the same as a backup
     saying there are none, and getting it wrong would have had an old backup
     quietly take down every live client link.
-  - **A document belongs to the share whose id it is named after**, and to no
-    other. `pdf_path` takes the id and the stored name together, and
+  - **A document belongs to one share and one link**, and is named after both:
+    `share-<id>-<start of the link's hash>.pdf` (`pdf_name`). The number alone
+    was not enough: a restore can give number 7 to another client, and its
+    files are in place a moment before the database is, so for that moment the
+    old link opened the new client's document. `pdf_path` takes the row and
     everything goes through it: the download, a revocation, the backup, a
-    restore and the cleanup. A stored name is a string that can arrive in an
-    uploaded backup; believing it let one client's link hand out, and one
-    revocation delete, another client's document.
+    restore and the cleanup. It accepts that name, or `share-<id>.pdf` from a
+    server that made it earlier, and nothing else; a stored name is a string
+    that can arrive in an uploaded backup. In a backup a document is always
+    `share-<id>.pdf`, which every version of the panel can read. A restored
+    document goes through `assert_price_free` like a new one.
   - **What a visitor may read is a list, not whatever is stored.** The public
     routes send `SNAPSHOT_FIELDS`, `PRODUCT_FIELDS` and `SPEC_LABELS` and
     nothing else, and the price check reads the record again on the way out. A
-    snapshot that fails either answers like a link that does not exist.
+    snapshot that fails either is shown as an empty catalogue, never as it
+    stands.
   - **Revoked means revoked**: the page, the data, the pictures and the
     document stop together, and the row stays so the history reads straight.
     An expired link says so (410) because that is something a client can ask
@@ -1255,7 +1263,11 @@ documentation). Non-negotiable rules from it:
     `jobs.restored_row`, `design.restored_doc`, `content.restored_page`,
     `restored_text` and `restored_rental`, `media.restored_picture`,
     `mailer.clean_setting`, `admin_api.clean_setting`,
-    `jasani.restored_hidden`), so the two cannot drift. Read a member through
+    `jasani.restored_hidden`), and it has to accept everything that function
+    ever stored: a limit measured on typed text is not the limit of the stored
+    one, and a cut can leave a space. `tests/test_backup_keeps_everything.py`
+    saves every kind of thing at its longest and brings it back; add a new one
+    there. Read a member through
     `_unpacked`, never `z.read`, which unpacks before it looks at the size. A
     stored path is checked again where it is *used*
     (`catalogue_share.pdf_path`, `media.override_name_ok`,
@@ -1270,9 +1282,14 @@ documentation). Non-negotiable rules from it:
     meanwhile. `_Swap` keeps every file it replaces and a journal; the
     database commit decides. A restore that was cut off is undone, or
     finished, when the server starts and once a minute after. For a moment
-    between the files and the commit a visitor can see a new picture on an old
-    page. Anything new that writes what a restore replaces, outside a
-    signed-in admin request, has to hold `maintenance.writing()`.
+    between the files and the commit a visitor can see the backup's artwork or
+    rental list on an old page, but never another client's catalogue. Files are
+    moved **before** `aa._lock` is taken: counting a view takes that lock on
+    the event loop, so holding it while a disk works stops the whole site.
+    Anything new that writes what a restore replaces, outside a signed-in admin
+    request, has to hold `maintenance.writing()`: a worker thread that outlives
+    its request (the rental import) and a route in `LARGE_UPLOAD_PATHS`, which
+    the middleware leaves to say so itself once its upload has arrived.
   - A new store in the backup needs all of this.
 - Arabic publishes a full RTL edition under `/ar/` when `site.languages`
   includes `ar`; both editions are baked by the same publish action.

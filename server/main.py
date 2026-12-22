@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.requests import ClientDisconnect
 
 from . import config, jasani, mailer, maintenance, notify, security, storage, supplier_video
 
@@ -44,12 +45,12 @@ MAX_BODY_BYTES = 8 * 1024 * 1024  # generous cap; CV endpoint enforces 5 MB on t
 # photographs, and a backup carries the media library — without its own
 # allowance a real one was answered with a 413 before the restore saw it. Each
 # enforces its own limits on what is inside (server/rental_import.py,
-# server/backup.py), behind its own permission.
+# server/backup.py), behind its own permission, and is not held to be saving
+# while it arrives: the import says so once its files are here, the other two
+# change nothing or are the restore.
 LARGE_UPLOAD_PATHS = ("/api/admin/rentals/import/validate",
                       "/api/admin/backup/inspect", "/api/admin/backup/restore")
 MAX_LARGE_BODY_BYTES = 110 * 1024 * 1024
-#: Admin requests that change nothing a restore replaces, or are the restore.
-NOT_SAVING = ("/api/admin/backup/inspect", "/api/admin/backup/restore")
 
 
 # ---------------- security headers ----------------
@@ -94,12 +95,17 @@ async def security_headers(request: Request, call_next):
                 return JSONResponse({"detail": "Request too large."}, status_code=413)
     if (request.method not in ("GET", "HEAD", "OPTIONS")
             and request.url.path.startswith("/api/admin/")
-            and request.url.path not in NOT_SAVING
+            and request.url.path not in LARGE_UPLOAD_PATHS
             # whoever is saving makes a restore wait, so not just anybody may
             and admin_api.current_session(request) is not None):
         try:
+            # nothing is being saved until all of it is here, and an upload
+            # that stalls half way would hold every restore up
+            await request.body()
             with maintenance.writing():
                 response = await call_next(request)
+        except ClientDisconnect:
+            response = Response(status_code=400)      # nobody is there to read it
         except maintenance.Busy as exc:
             response = JSONResponse({"detail": str(exc)}, status_code=503,
                                     headers={"Retry-After": "30"})

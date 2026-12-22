@@ -1,8 +1,11 @@
 """Admin panel Phase 0 + 1 — auth, 2FA, roles, audit, requests inbox, Jasani console."""
 from __future__ import annotations
 
+import html
 import json
 import re
+import shutil
+import subprocess
 from urllib.parse import quote
 import time
 
@@ -10,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server import adminauth as aa
-from server import design, security, storage
+from server import config, design, security, storage
 from server.main import app
 
 
@@ -3452,3 +3455,22 @@ def test_the_video_element_can_be_pointed_at_a_real_video():
     baked = client.get("/admin/preview/contact").text
     assert "youtube-nocookie.com/embed/dQw4w9WgXcQ" in baked
     client.post("/api/admin/design/contact", json={"doc": {}}, headers={"X-CSRF": me["csrf"]})
+
+
+# ---------------- what a visitor types is text, wherever the panel shows it ----------------
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+@pytest.mark.parametrize("script", ["app.js", "login.js"])
+def test_a_quote_mark_cannot_leave_an_attribute(script):
+    """The activity log shows the address of a failed sign-in in a title="…",
+    and anybody on the internet can fail to sign in."""
+    js = (config.BASE_DIR / "server/adminui/assets" / script).read_text(encoding="utf-8")
+    esc = re.search(r"  function esc\(s\) \{.*?\n  \}\n", js, re.S).group(0)
+    # a browser's own rule for the text of an element
+    page = """var document = {createElement: function () { return {set textContent(v) {
+      this.innerHTML = v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }}; }};"""
+    typed = """x" style="position:fixed" onmouseover='go()' <b>&"""
+    out = subprocess.run(["node", "-e", page + esc + "process.stdout.write(esc(process.argv[1]) + '|' + esc(null))",
+                          typed], capture_output=True, text=True, check=True).stdout
+    assert not set("\"'<>") & set(out)
+    assert html.unescape(out) == typed + "|"

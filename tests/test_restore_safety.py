@@ -23,10 +23,10 @@ from fastapi.testclient import TestClient
 from server import adminauth as aa
 from server import backup, catalogue_share as cs
 from server import collections as co
-from server import config, content, jobs, mailer, maintenance, media
+from server import config, content, jobs, mailer, maintenance, media, rental_import
 from server.main import app
 
-from tests.backup_helpers import GLB, PDF, WEBP, _image, library_name, photo
+from tests.backup_helpers import GLB, PDF, WEBP, _image, library_name, photo, put_shares
 from tests.test_backup_restore import (SVG, archive, content_rows, seed_content,  # noqa: F401
                                        share_row, signed_in, stores)
 
@@ -340,6 +340,116 @@ def test_somebody_who_is_not_signed_in_cannot_hold_a_restore_up(stores, monkeypa
     assert seen == []
 
 
+def test_an_upload_that_stalls_does_not_hold_a_restore_up(stores):
+    """Half a picture and then nothing: a laptop that went to sleep. Nothing
+    is being saved until all of it is here."""
+    import asyncio
+
+    c, head = signed_in()
+    cookie = "; ".join(f"{k}={v}" for k, v in c.cookies.items())
+    headers = {"cookie": cookie, "host": "testserver", "content-length": "5000",
+               "content-type": "application/json", "x-csrf": head["X-CSRF"]}
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": "/api/admin/settings", "raw_path": b"/api/admin/settings",
+             "query_string": b"", "root_path": "", "client": ("testclient", 1),
+             "server": ("testserver", 80),
+             "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
+
+    async def go() -> list:
+        gone, sent = asyncio.Event(), []
+        first = [{"type": "http.request", "body": b'{"values": ', "more_body": True}]
+
+        async def receive():
+            if first:
+                return first.pop()
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        request = asyncio.create_task(app(scope, receive, send))
+        await asyncio.sleep(0.3)
+        assert not request.done()
+        with maintenance.alone(0):
+            pass
+        gone.set()
+        await asyncio.wait_for(request, 5)            # and it ends without an error
+        return sent
+
+    assert all(m.get("status", 400) == 400 for m in asyncio.run(go()))
+
+
+def test_the_website_does_not_wait_while_files_are_moved_or_read(stores, monkeypatch):
+    """Counting a view of a catalogue takes the database's lock on the event
+    loop, so whoever holds it for seconds stops every page of the site."""
+    seen = []
+
+    def free_during(owner, name):
+        real = getattr(owner, name)
+
+        def wrapped(*a, **k):
+            seen.append((name, not aa._lock.locked()))
+            return real(*a, **k)
+
+        monkeypatch.setattr(owner, name, wrapped)
+
+    put_shares([share_row(pdf_file="")])
+    free_during(backup._Swap, "put")
+    free_during(backup, "_sync")
+    free_during(cs, "_parse_snapshot")
+    blob, _ = backup.create()
+    backup.restore(blob, "test")
+    assert {name for name, _ in seen} == {"put", "_sync", "_parse_snapshot"}
+    assert [name for name, free in seen if not free] == []
+
+
+CHAIRS = b"id,name,category\n" + b"".join(b"rent-c%d,Chair %d,Seating\n" % (n, n) for n in range(60))
+
+
+def test_an_import_does_not_run_into_a_restore(stores):
+    """It goes on after its request has been answered, a batch at a time, so
+    a restore between two batches would leave half of each."""
+    c, head = signed_in()
+
+    def upload():
+        return c.post("/api/admin/rentals/import/validate", headers=head,
+                      data={"createCategories": "yes"}, files={"file": ("chairs.csv", CHAIRS, "text/csv")})
+
+    before = content.rentals_load()
+    with maintenance.alone():
+        r = upload()                                  # it stores the pictures it finds
+        assert r.status_code == 503 and "being restored" in r.json()["detail"]
+    token = upload().json()["token"]
+    by = "owner@elitemarcom.com"
+    with maintenance.alone():
+        rental_import.run_job(token, by)
+    job = rental_import.job_public(rental_import.get_job(token, by))
+    assert job["state"] == "done" and job["counts"]["created"] == 0
+    assert "being restored" in job["failures"][-1]["message"]
+    assert content.rentals_load() == before
+
+
+def test_a_restore_waits_for_an_import_that_is_already_running(stores, monkeypatch):
+    c, head = signed_in()
+    token = c.post("/api/admin/rentals/import/validate", headers=head, data={"createCategories": "yes"},
+                   files={"file": ("chairs.csv", CHAIRS, "text/csv")}).json()["token"]
+    tried = []
+    real = content._write_rentals
+
+    def write(products):
+        with pytest.raises(maintenance.Busy):
+            with maintenance.alone(0):
+                pass
+        tried.append(1)
+        real(products)
+
+    monkeypatch.setattr(content, "_write_rentals", write)
+    rental_import.run_job(token, "owner@elitemarcom.com")
+    assert len(tried) == 3
+    assert len([i for i in content.rentals_load()[0] if i["id"].startswith("rent-c")]) >= 60
+
+
 def child(code: str, runtime, **popen):
     env = {**os.environ, "EM_RUNTIME_DIR": str(runtime), "PYTHONPATH": str(config.BASE_DIR)}
     return subprocess.Popen([sys.executable, "-c", textwrap.dedent(code)], env=env,
@@ -423,7 +533,7 @@ def test_a_restore_killed_part_way_is_finished_or_undone(stores, step):
     (media.OVERRIDES_DIR / "assets").mkdir(parents=True)
     (media.OVERRIDES_DIR / "assets" / "one.webp").write_bytes(old)
     (media.OVERRIDES_DIR / "assets" / "two.webp").write_bytes(old)
-    cs.restore_state([share_row(title="Before", pdf_file="")], [], "test")
+    put_shares([share_row(title="Before", pdf_file="")])
     content.rentals_save_item({"id": "rent-chair", "name": "Chair", "category": "Seating"})
     before = everything(stores)
     blob = archive([("overrides/assets/one.webp", new), ("overrides/assets/two.webp", new),
@@ -449,7 +559,7 @@ def test_a_restore_killed_part_way_is_finished_or_undone(stores, step):
         assert now["content"] == ["Restored"] and now["shares"] == [(7, "After")]
         assert now["overrides/assets/one.webp"] == now["overrides/assets/two.webp"] == new
         assert json.loads(now["data/rental-inventory.json"]) == {"products": []}
-        assert now["catalogue-shares/share-7.pdf"] == PDF
+        assert now["catalogue-shares/" + cs.pdf_name(share_row())] == PDF
     else:
         assert now == before
     # and the same backup goes in cleanly afterwards

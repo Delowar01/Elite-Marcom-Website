@@ -8,7 +8,8 @@
   function esc(s) {
     var d = document.createElement("div");
     d.textContent = String(s == null ? "" : s);
-    return d.innerHTML;
+    // innerHTML leaves quotes alone, and most of these end up in an attribute
+    return d.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
   function setStatus(msg, isErr) {
     statusEl.textContent = msg || "";

@@ -60,6 +60,10 @@ FALLBACK_IMAGE = "/assets/portfolio/team-experience.webp"
 RICH_FIELDS = ("description", "responsibilities", "requirements", "qualifications",
                "skills", "benefits")
 RICH_MAX = 20000
+#: The same section once it is stored: `sanitize_body` writes `"` as six
+#: characters and gives a link its `target` and `rel`, so what was just inside
+#: the limit when it was typed is several times that in the database.
+STORED_MAX = RICH_MAX * 10
 
 _SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$")
 _RESERVED_SLUGS = {"new", "apply", "index", "general"}
@@ -407,18 +411,18 @@ def visible_on_site(job: dict | None) -> bool:
 
 # ---------------- writing ----------------
 
-def _clean(values: dict, existing: dict | None) -> dict:
+def _clean(values: dict, existing: dict | None, longest: int = RICH_MAX) -> dict:
     """Validate one submission into a stored record. Raises JobError with a
     sentence the admin can act on."""
     data = dict(existing) if existing else _defaults()
     for key, limit in _TEXT_FIELDS.items():
         if key in values:
             text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(values[key] or ""))
-            data[key] = re.sub(r"\s+", " ", text).strip()[:limit]
+            data[key] = re.sub(r"\s+", " ", text).strip()[:limit].rstrip()
     for key in RICH_FIELDS:
         if key in values:
             raw = str(values[key] or "")
-            if len(raw) > RICH_MAX:
+            if len(raw) > longest:
                 raise JobError("One of the long sections is too long — keep each under 20,000 characters.")
             data[key] = sanitize_body(raw)
     if "employmentType" in values:
@@ -485,7 +489,7 @@ def restored_row(row: dict) -> tuple | None:
         stored = json.loads(row["data"])
         if stored.get("poster") and not stored.get("featuredImage"):
             stored["featuredImage"] = stored["poster"]
-        data = _clean(stored, None)
+        data = _clean(stored, None, STORED_MAX)
     except (JobError, AttributeError, TypeError, ValueError, RecursionError):
         return None
     return (row["id"], row["slug"], row["status"], json.dumps(data, ensure_ascii=False),

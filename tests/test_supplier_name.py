@@ -388,6 +388,44 @@ def test_printing_details_cached_before_this_are_cleaned_as_they_are_read(printi
     assert areas_of() == CLEAN and printing == []
 
 
+def test_an_area_with_nothing_but_the_name_is_not_an_area(printing):
+    BRANDING.append({"name": "Jasani", "pricing_products": ["JASANI"]})
+    try:
+        assert areas_of() == CLEAN
+        jasani._branding_cache_path("ksa", "2000").write_text(json.dumps({
+            "fetchedAt": time.time(), "decoder": jasani.BRANDING_DECODER_VERSION,
+            "areas": [{"name": a["name"], "methods": a["pricing_products"]} for a in BRANDING]}))
+        assert areas_of() == CLEAN
+    finally:
+        BRANDING.pop()
+
+
+def test_site_insights_does_not_say_it_for_products_seen_before_this(monkeypatch, tmp_path):
+    """A visit is recorded with the product's name as the page showed it."""
+    import threading
+
+    from server import analytics
+
+    monkeypatch.setattr(analytics, "_DB_PATH", tmp_path / "analytics.db")
+    monkeypatch.setattr(analytics, "_local", threading.local())
+    for _ in range(4):
+        analytics.record("product_view", meta="Atlas Pen")
+    for kind, count in (("product_view", 5), ("add_to_request", 2), ("manual_download", 1)):
+        for n in range(count):
+            analytics.record(kind, meta="JASANI - Zephyr Bottle" if n % 2 else "Zephyr Bottle")
+    analytics.record("filter_use", meta="brand: Jasani")
+    analytics.record("catalog_search", meta="jasani zephyr")      # a visitor's own words
+    res = client.get("/api/admin/insights")
+    assert res.status_code == 200
+    got = res.json()
+    atlas = {"label": "Atlas Pen", "views": 4, "adds": 0, "rate": 0.0}
+    assert got["products"] == [{"label": "Zephyr Bottle", "count": 5}, {"label": "Atlas Pen", "count": 4}]
+    assert got["productFlow"] == [{"label": "Zephyr Bottle", "views": 5, "adds": 2, "rate": 40.0}, atlas]
+    assert got["addToRequest"] == [{"label": "Zephyr Bottle", "count": 2}]
+    assert got["manuals"] == [{"label": "Zephyr Bottle", "count": 1}]
+    assert not any(NAME.search(r["label"]) for r in got["filters"])
+
+
 def test_a_printing_manual_we_draw_does_not_say_it(printing):
     """Nor is yesterday's copy, drawn with the name in it, handed out again."""
     old = jasani._manual_paths("ksa", "gen2-2000")

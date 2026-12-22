@@ -130,10 +130,19 @@ def asset_path(name: str):
     return path if path.exists() and inside(assets_dir(), path) else None
 
 
-def pdf_name(share_id) -> str:
-    """The one name a share's document can have. The number in it is the
-    share's, which is what ties a document to a link."""
-    return f"share-{int(share_id)}.pdf"
+def pdf_name(row) -> str:
+    """What a share's document is called on this server: the share's number
+    **and its link**. The number alone is not enough to tie the two together.
+    A restore can give number 7 to another client, and puts its files in place
+    a moment before the database says so; a document that is named after its
+    link as well can never answer the old one."""
+    return f"share-{int(row['id'])}-{row['token_hash'][:16]}.pdf"
+
+
+def _numbered_name(row) -> str:
+    """What it is called in a backup, and was called on a server before the
+    link was part of the name. Nothing is written under this name any more."""
+    return f"share-{int(row['id'])}.pdf"
 
 
 def pdf_path(row):
@@ -145,9 +154,11 @@ def pdf_path(row):
     backup, and unlinked when a share is revoked or lapses, and every one of
     those goes through here.
     """
-    name = pdf_name(row["id"])
+    name = row["pdf_file"]
+    if name not in (pdf_name(row), _numbered_name(row)):
+        return None
     path = pdf_dir() / name
-    return path if row["pdf_file"] == name and inside(pdf_dir(), path) else None
+    return path if inside(pdf_dir(), path) else None
 
 
 # ---------------- tokens ----------------
@@ -590,7 +601,7 @@ def _insert(token: str, *, title: str, market: str, products: list[dict],
              now, by[:200], expires_at))
         share_id = int(cur.lastrowid)
         if pdf is not None:
-            name = pdf_name(share_id)
+            name = pdf_name({"id": share_id, "token_hash": hash_token(token)})
             (pdf_dir() / name).write_bytes(pdf)
             conn.execute("UPDATE catalogue_shares SET pdf_file=?, pdf_bytes=? WHERE id=?",
                          (name, len(pdf), share_id))
@@ -799,7 +810,10 @@ def _loads(raw) -> tuple[dict | None, bool]:
         if not _snapshot_ok(data):
             return None, False
         public = _public(data)
-        assert_snapshot_price_free(public.get("products") or [], public.get("title") or "")
+        # as it was frozen, and as it is about to be read: taking a name out
+        # can bring a word and a figure together
+        for shown in (public, _unnamed(public)):
+            assert_snapshot_price_free(shown.get("products") or [], shown.get("title") or "")
     except (ShareError, TypeError, ValueError, RecursionError):
         return None, False
     return public, public == data
@@ -807,14 +821,17 @@ def _loads(raw) -> tuple[dict | None, bool]:
 
 def _parse_snapshot(raw) -> dict:
     data, _ = _loads(raw)
-    if data is None:
-        return {}
+    return {} if data is None else _unnamed(data)
+
+
+def _unnamed(data: dict) -> dict:
+    """A share made before product text stopped naming its supplier is cleaned
+    as it is read; the stored record stays exactly as it was frozen."""
     from .jasani import without_supplier_name as clean
 
-    #: a share made before product text stopped naming its supplier is cleaned
-    #: as it is read; the stored record stays exactly as it was frozen
-    data["title"] = clean(data.get("title") or "")
-    for item in data.get("products") or []:
+    data = {**data, "title": clean(data.get("title") or ""),
+            "products": [dict(p) for p in data.get("products") or []]}
+    for item in data["products"]:
         item["name"] = clean(item.get("name") or "") or item.get("code") or "Product"
         if item.get("desc"):
             item["desc"] = clean(item["desc"], prose=True)
@@ -1009,7 +1026,8 @@ def cleanup(now: float | None = None, grace: float | None = None) -> dict:
         if expired:
             conn.commit()
         live = conn.execute(
-            "SELECT id, snapshot, pdf_file FROM catalogue_shares WHERE snapshot<>''").fetchall()
+            "SELECT id, token_hash, snapshot, pdf_file FROM catalogue_shares "
+            "WHERE snapshot<>''").fetchall()
     keep: set[str] = set()
     owned: set[str] = set()
     for row in live:
@@ -1106,8 +1124,20 @@ def is_live(row: dict, now: float | None = None) -> bool:
             and (not row.get("expires_at") or int(row["expires_at"]) > stamp))
 
 
-def backup_state() -> dict:
-    """The share rows, and the files the live ones need.
+def stored() -> tuple[list[dict], list[dict]]:
+    """The share rows and the picture index, as the database has them."""
+    from . import adminauth as aa
+
+    db = aa._connect()
+    return ([dict(r) for r in db.execute("SELECT * FROM catalogue_shares ORDER BY created_at DESC")],
+            [dict(r) for r in db.execute("SELECT url_key, hash, bytes, fetched_at, last_used_at "
+                                         "FROM catalogue_assets")])
+
+
+def backup_state(shares: list[dict], assets: list[dict]) -> dict:
+    """The share rows, and the files the live ones need, from what `stored`
+    returned. Reading a catalogue of five hundred products takes a moment, so
+    this is done after the database has been let go of.
 
     Every row is carried, because who shared what and when it was stopped is
     history worth keeping and costs a few hundred bytes. The **weight** — the
@@ -1116,49 +1146,43 @@ def backup_state() -> dict:
 
     `missing` counts files a live share names and the server no longer has.
     There is nothing to carry for those, and the backup says so rather than
-    leaving it to be found out after a restore.
+    leaving it to be found out after a restore. `pdfs` is each document's name
+    in the backup, which any version of the panel can read, and where it is.
     """
-    from . import adminauth as aa
-
     now = time.time()
-    shares: list[dict] = []
-    assets: set[str] = set()
-    pdfs: list[str] = []
+    pictures: set[str] = set()
+    pdfs: list[tuple] = []
     missing = live = 0
-    for found in aa._connect().execute(
-            "SELECT * FROM catalogue_shares ORDER BY created_at DESC").fetchall():
-        row = dict(found)
-        shares.append(row)
+    for row in shares:
         if not is_live(row, now):
             #: history without weight: a withdrawn or lapsed link has nothing
             #: left to serve, so its copy of the catalogue is not carried
             row.update(snapshot="", pdf_file="", pdf_bytes=0)
             continue
         live += 1
-        for digest in hashes_for(row) - assets:
+        for digest in hashes_for(row) - pictures:
             if asset_path(digest) is None:
                 missing += 1
             else:
-                assets.add(digest)
+                pictures.add(digest)
         if row["pdf_file"]:
             document = pdf_path(row)
             if document is not None and document.exists():
-                pdfs.append(document.name)
+                row["pdf_file"] = _numbered_name(row)
+                pdfs.append((row["pdf_file"], document))
             else:
                 row.update(pdf_file="", pdf_bytes=0)
                 missing += 1
-    index = [dict(r) for r in aa._connect().execute(
-        "SELECT url_key, hash, bytes, fetched_at, last_used_at FROM catalogue_assets").fetchall()
-        if r["hash"] in assets]
-    return {"shares": shares, "assets": index, "files": sorted(assets), "pdfs": sorted(pdfs),
-            "missing": missing, "live": live}
+    return {"shares": shares, "assets": [a for a in assets if a["hash"] in pictures],
+            "files": sorted(pictures), "pdfs": sorted(pdfs), "missing": missing, "live": live}
 
 
 def checked_state(shares: list[dict] | None, assets: list[dict] | None, documents=()
-                  ) -> tuple[list[dict] | None, list[dict], set[str], int]:
+                  ) -> tuple[list[dict] | None, list[dict], dict[str, str], int]:
     """(rows that may go back, picture index, documents to put back, refused).
 
-    `documents` is what the backup holds. Raises `ValueError` or `TypeError` on
+    `documents` is what the backup holds, and what comes back is the name each
+    of them gets on this server. Raises `ValueError` or `TypeError` on
     a row that is not a share at all, before anything has been written.
 
     A share is left out when it cannot be one of ours: no usable number or
@@ -1169,8 +1193,8 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None, document
     number may be somebody else's.
     """
     if shares is None:
-        return None, [], set(), 0
-    kept, owned, refused = [], set(), 0
+        return None, [], {}, 0
+    kept, owned, refused = [], {}, 0
     taken: set = set()
     now = int(time.time())
     for r in shares:
@@ -1195,9 +1219,10 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None, document
             row["snapshot"] = json.dumps(public, ensure_ascii=False)
             refused += 1
         if row["pdf_file"]:
-            if (row["pdf_file"] == pdf_name(row["id"]) and row["pdf_file"] in documents
+            if (row["pdf_file"] == _numbered_name(row) and row["pdf_file"] in documents
                     and row["allow_pdf"] and row["snapshot"] and not row["revoked_at"]):
-                owned.add(row["pdf_file"])
+                owned[row["pdf_file"]] = pdf_name(row)
+                row["pdf_file"] = pdf_name(row)
             else:
                 row["pdf_file"], row["pdf_bytes"] = "", 0
                 refused += 1
@@ -1215,11 +1240,18 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None, document
     return kept, index, owned, refused
 
 
-def restore_state(shares: list[dict] | None, assets: list[dict] | None,
-                  by: str) -> dict:
-    """Put the share table back exactly as it was.
+def forget_all() -> None:
+    """Drop what is remembered about shares: the table under it was replaced."""
+    _SNAPSHOTS.clear()
+    _HASHES.clear()
 
-    The id is preserved, because a share's document is stored under it, and
+
+def write_state(conn, shares: list[dict] | None, assets: list[dict]) -> dict:
+    """Put the share table back exactly as it was, from rows `checked_state`
+    has passed. The caller holds the lock and commits, so a backup restores its
+    links and the website in one transaction.
+
+    The number is preserved, because a share's document is stored under it, and
     so is `token_hash` — that is what makes the link a client already holds
     keep working. The raw token is not in the backup and is not needed.
 
@@ -1229,32 +1261,6 @@ def restore_state(shares: list[dict] | None, assets: list[dict] | None,
     Getting that wrong would have had restoring a six-month-old backup
     silently kill every link a client is holding today.
     """
-    from . import adminauth as aa
-
-    shares, assets, _, _ = checked_state(shares, assets,
-                                         {p.name for p in pdf_dir().glob("*.pdf")})
-    with aa._lock:
-        conn = aa._connect()
-        try:
-            result = write_state(conn, shares, assets)
-            conn.commit()
-        except BaseException:
-            conn.rollback()                  # never half a table of links
-            raise
-    forget_all()
-    return result
-
-
-def forget_all() -> None:
-    """Drop what is remembered about shares: the table under it was replaced."""
-    _SNAPSHOTS.clear()
-    _HASHES.clear()
-
-
-def write_state(conn, shares: list[dict] | None, assets: list[dict]) -> dict:
-    """The statements of `restore_state`, for rows `checked_state` has passed.
-    The caller holds the lock and commits, so a backup restores its links and
-    the website in one transaction."""
     if shares is None:
         return {"shares": 0, "assets": 0, "skipped": True}
     now = int(time.time())

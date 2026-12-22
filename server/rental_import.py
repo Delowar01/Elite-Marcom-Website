@@ -27,7 +27,7 @@ import time
 import urllib.parse
 import zipfile
 
-from . import config
+from . import config, maintenance
 
 # ---------------- limits ----------------
 
@@ -852,12 +852,48 @@ def job_public(job: dict) -> dict:
     }
 
 
+def _write_rows(job: dict, todo: list[dict]) -> None:
+    from . import content
+
+    for start in range(0, len(todo), BATCH_SIZE):
+        batch = todo[start:start + BATCH_SIZE]
+        with _write_lock:
+            products, _ = content.rentals_load()
+            index = {str(p.get("id") or ""): i for i, p in enumerate(products)}
+            applied = 0
+            for rec in batch:
+                try:
+                    clean = content._clean_rental(rec["product"])
+                    if clean["id"] in index:
+                        products[index[clean["id"]]] = clean
+                        rec["_done"] = "updated"
+                    else:
+                        index[clean["id"]] = len(products)
+                        products.append(clean)
+                        rec["_done"] = "created"
+                    applied += 1
+                except Exception as exc:
+                    rec["_done"] = "failed"
+                    job["failures"].append(
+                        {"row": rec["row"], "id": rec["id"], "name": rec["name"],
+                         "field": "", "message": str(exc)[:300]})
+            if applied:
+                content._write_rentals(products)
+        for rec in batch:
+            done = rec.pop("_done", "failed")
+            if done == "created":
+                job["counts"]["created"] += 1
+            elif done == "updated":
+                job["counts"]["updated"] += 1
+            else:
+                job["counts"]["failed"] += 1
+            job["done"] += 1
+
+
 def run_job(token: str, by: str) -> None:
     """Write the staged rows, a batch at a time. Each batch is persisted with
     the inventory's own atomic replace, so a failure late in a long import
     leaves the items already written intact rather than rolling the lot back."""
-    from . import content
-
     job = get_job(token, by)
     if job is None:
         return
@@ -876,40 +912,15 @@ def run_job(token: str, by: str) -> None:
                 job["failures"].append({"row": r["row"], "id": r["id"], "name": r["name"],
                                         "field": e["field"], "message": e["message"]})
     try:
-        for start in range(0, len(todo), BATCH_SIZE):
-            batch = todo[start:start + BATCH_SIZE]
-            with _write_lock:
-                products, _ = content.rentals_load()
-                index = {str(p.get("id") or ""): i for i, p in enumerate(products)}
-                applied = 0
-                for rec in batch:
-                    try:
-                        clean = content._clean_rental(rec["product"])
-                        if clean["id"] in index:
-                            products[index[clean["id"]]] = clean
-                            rec["_done"] = "updated"
-                        else:
-                            index[clean["id"]] = len(products)
-                            products.append(clean)
-                            rec["_done"] = "created"
-                        applied += 1
-                    except Exception as exc:
-                        rec["_done"] = "failed"
-                        job["failures"].append(
-                            {"row": rec["row"], "id": rec["id"], "name": rec["name"],
-                             "field": "", "message": str(exc)[:300]})
-                if applied:
-                    content._write_rentals(products)
-            for rec in batch:
-                done = rec.pop("_done", "failed")
-                if done == "created":
-                    job["counts"]["created"] += 1
-                elif done == "updated":
-                    job["counts"]["updated"] += 1
-                else:
-                    job["counts"]["failed"] += 1
-                job["done"] += 1
+        # the request that started this is over, so it says for itself that it
+        # is writing: a restore between two batches would leave half of each
+        with maintenance.writing():
+            _write_rows(job, todo)
         job["state"] = "done"
+    except maintenance.Busy as exc:
+        job["state"] = "done"
+        job["failures"].append({"row": "", "id": "", "name": "", "field": "",
+                                "message": str(exc)})
     except Exception as exc:      # pragma: no cover - defensive
         job["state"] = "done"
         job["failures"].append({"row": "", "id": "", "name": "", "field": "",

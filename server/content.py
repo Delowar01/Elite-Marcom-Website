@@ -213,18 +213,26 @@ def page_source(page: str) -> str:
                              cfg.get("description") or "")
 
 
+def _line(text, limit: int) -> str:
+    """One line of at most `limit` characters. A cut can fall just after a
+    word, and a space left at the end would make it another text when it is
+    read again, so the ends are trimmed last."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:limit].rstrip()
+
+
 def _page_texts(label, title, description) -> tuple[str, str, str]:
-    label = re.sub(r"\s+", " ", str(label or "")).strip()[:60]
+    label = _line(label, 60)
     if not label:
         raise ValueError("Give the page a name.")
-    title = re.sub(r"\s+", " ", str(title or "")).strip()[:200] or f"{label} — Elite Marcom"
-    return label, title, re.sub(r"\s+", " ", str(description or "")).strip()[:300]
+    return label, _line(title, 200) or f"{label} — Elite Marcom", _line(description, 300)
 
 
 def restored_page(row: dict) -> tuple | None:
     """A panel-made page out of a backup, or None when `page_create` could not
     have made it: (slug, label, title, description, nav)."""
-    texts = (row["label"], row["title"], row.get("description") or "")
+    # trimmed here because a text cut by an older version may end in a space
+    texts = tuple(t.rstrip() if isinstance(t, str) else t
+                  for t in (row["label"], row["title"], row.get("description") or ""))
     try:
         if not page_slug_ok(row["slug"]) or _page_texts(*texts) != texts:
             return None
@@ -264,13 +272,9 @@ def page_update(slug: str, label: str | None, title: str | None,
     current = next((p for p in custom_pages() if p["slug"] == slug), None)
     if current is None:
         raise ValueError("unknown page")
-    label = re.sub(r"\s+", " ", str(label)).strip()[:60] if label is not None else current["label"]
-    if not label:
-        raise ValueError("Give the page a name.")
-    title = (re.sub(r"\s+", " ", str(title)).strip()[:200] if title is not None
-             else current["title"]) or f"{label} — Elite Marcom"
-    description = (re.sub(r"\s+", " ", str(description)).strip()[:300]
-                   if description is not None else current["description"])
+    label, title, description = _page_texts(
+        *(current[k] if new is None else new
+          for k, new in (("label", label), ("title", title), ("description", description))))
     nav_value = current["nav"] if nav is None else (1 if nav else 0)
     with aa._lock:
         conn = aa._connect()
@@ -950,13 +954,19 @@ def restored_rental(item: dict) -> tuple[dict | None, bool]:
         clean = _clean_rental(item)
     except (OverflowError, ValueError):
         return None, False
+    def trimmed(v):
+        """An older version could leave a space where it cut a text."""
+        if isinstance(v, list):
+            return [trimmed(one) for one in v]
+        return v.rstrip() if isinstance(v, str) else v
+
     # a field a newer or older panel did not have is not a field that was lost
-    return clean, all(clean[k] == v for k, v in item.items() if k in clean and v)
+    return clean, all(clean[k] == trimmed(v) for k, v in item.items() if k in clean and v)
 
 
 def _clean_rental(item: dict) -> dict:
     def s(key, maxlen, required=False):
-        v = re.sub(r"\s+", " ", str(item.get(key) or "")).strip()[:maxlen]
+        v = _line(item.get(key), maxlen)
         if required and not v:
             raise ValueError(f"{key} is required")
         return v
@@ -988,11 +998,9 @@ def _clean_rental(item: dict) -> dict:
         "featured": bool(item.get("featured")),
         "image": image,
         "images": images or ([image] if image else []),
-        "description": str(item.get("description") or "").strip()[:2000],
-        "tags": [s2 for s2 in (re.sub(r"\s+", " ", str(t)).strip()[:40]
-                               for t in (item.get("tags") or [])) if s2][:12],
-        "specs": [s2 for s2 in (re.sub(r"\s+", " ", str(t)).strip()[:200]
-                                for t in (item.get("specs") or [])) if s2][:15],
+        "description": str(item.get("description") or "").strip()[:2000].rstrip(),
+        "tags": [t for t in (_line(t, 40) for t in (item.get("tags") or [])) if t][:12],
+        "specs": [t for t in (_line(t, 200) for t in (item.get("specs") or [])) if t][:15],
         "stockByMarket": {"ksa": qty("ksa"), "uae": qty("uae")},
     }
 

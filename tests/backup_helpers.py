@@ -36,3 +36,26 @@ def library_name(data: bytes) -> str:
 
 def asset_name(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest() + ".webp"
+
+
+def put_shares(rows: list[dict], assets: list[dict] = ()) -> None:
+    """Share rows straight into the database, as if they had always been there."""
+    from server import adminauth as aa
+    from server import catalogue_share as cs
+
+    with aa._lock:
+        cs.write_state(aa._connect(), rows, list(assets))
+        aa._connect().commit()
+    cs.forget_all()
+
+
+def drawn(*lines: str) -> bytes:
+    """A real one-page document with these lines printed on it."""
+    from reportlab.pdfgen.canvas import Canvas
+
+    buf = io.BytesIO()
+    page = Canvas(buf, pageCompression=1)
+    for n, line in enumerate(lines):
+        page.drawString(50, 700 - 20 * n, line)
+    page.save()
+    return buf.getvalue()

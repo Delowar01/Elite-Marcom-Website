@@ -13,6 +13,7 @@ import io
 import json
 import time
 import zipfile
+import zlib
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +22,7 @@ from server import adminauth as aa
 from server import backup, catalogue as cat, catalogue_share as cs
 from server.main import app
 
+from tests.backup_helpers import drawn, put_shares
 from tests.test_backup_restore import (TOKEN, archive, share_row, signed_in,  # noqa: F401
                                        stores)
 
@@ -31,6 +33,10 @@ MINE, THEIRS = b"%PDF-1.4 the first client's", b"%PDF-1.4 the second client's"
 def second(**over) -> dict:
     return share_row(**{"id": 8, "token_hash": cs.hash_token(OTHER), "title": "Autumn gifts",
                         "pdf_file": "share-8.pdf", **over})
+
+
+#: what a document is called on this server: the share's number and its link
+SEVEN, EIGHT = cs.pdf_name(share_row()), cs.pdf_name(second())
 
 
 def documents() -> dict:
@@ -70,7 +76,7 @@ def test_a_restored_share_may_only_name_its_own_document(stores, name):
         catalogueShares=[share_row(pdf_file=name), second()]), "test")
     assert pdf(TOKEN).status_code == 404
     assert pdf(OTHER).content == THEIRS
-    assert documents() == {"share-8.pdf": THEIRS}         # nor is the unclaimed one written
+    assert documents() == {EIGHT: THEIRS}                 # nor is the unclaimed one written
     assert info["refused"] == 2
     index = TestClient(app).get(f"/catalogue/{TOKEN}/index.json").json()
     assert index["allowPdf"] is False                     # no button that would answer 404
@@ -126,25 +132,27 @@ def test_a_share_that_is_not_one_of_ours_is_left_out(stores, over):
 # ---------------- a row that is already in the database ----------------
 
 def test_one_catalogue_cannot_download_revoke_carry_or_sweep_away_anothers(two):
-    put_in_database(7, pdf_file="share-8.pdf")
-    assert pdf(TOKEN).status_code == 404
+    # the other share's document, and its own number with the other one's link
+    for name in (EIGHT, "share-8.pdf", EIGHT.replace("share-8", "share-7")):
+        put_in_database(7, pdf_file=name, expires_at=None, snapshot=json.dumps({"products": []}))
+        (cs.pdf_dir() / name).write_bytes(THEIRS)
+        assert pdf(TOKEN).status_code == 404
 
-    carried = {r["id"]: r["pdf_file"] for r in cs.backup_state()["shares"]}
-    assert carried == {7: "", 8: "share-8.pdf"}
+        carried = {r["id"]: r["pdf_file"] for r in cs.backup_state(*cs.stored())["shares"]}
+        assert carried == {7: "", 8: "share-8.pdf"}
 
-    put_in_database(7, expires_at=5)
-    cs.cleanup()
-    assert documents()["share-8.pdf"] == THEIRS and pdf(OTHER).content == THEIRS
+        put_in_database(7, expires_at=5)
+        cs.cleanup()
+        assert documents()[EIGHT] == THEIRS and pdf(OTHER).content == THEIRS
 
-    put_in_database(7, expires_at=None, pdf_file="share-8.pdf",
-                    snapshot=json.dumps({"products": []}))
+    put_in_database(7, expires_at=None, pdf_file=EIGHT, snapshot=json.dumps({"products": []}))
     cs.revoke(7, "test")
-    assert documents()["share-8.pdf"] == THEIRS and pdf(OTHER).content == THEIRS
+    assert documents()[EIGHT] == THEIRS and pdf(OTHER).content == THEIRS
 
 
 def test_revoking_and_expiring_still_remove_its_own(two):
     cs.revoke(7, "test")
-    assert "share-7.pdf" not in documents() and pdf(TOKEN).status_code == 404
+    assert SEVEN not in documents() and pdf(TOKEN).status_code == 404
     put_in_database(8, expires_at=int(time.time()) - 5)
     cs.cleanup()
     assert documents() == {}
@@ -156,7 +164,82 @@ def test_the_sweep_removes_a_document_no_live_share_owns(two):
     cs.cleanup()
     assert len(documents()) == 3              # it may belong to a share being made this minute
     cs.cleanup(grace=0)
+    assert documents() == {EIGHT: THEIRS}
+
+
+# ---------------- while a restore is running ----------------
+
+def before_links_were_in_the_name() -> None:
+    """The documents of a server that has not made or restored one since."""
+    for share_id, name in ((7, SEVEN), (8, EIGHT)):
+        (cs.pdf_dir() / name).rename(cs.pdf_dir() / f"share-{share_id}.pdf")
+        put_in_database(share_id, pdf_file=f"share-{share_id}.pdf")
+
+
+@pytest.mark.parametrize("old_names", [False, True])
+def test_a_link_opened_during_a_restore_never_gets_another_clients_document(
+        two, monkeypatch, old_names):
+    """The files go into place a moment before the database does, and for that
+    moment the old rows still answer. A backup of another server can use the
+    same numbers for other clients."""
+    if old_names:
+        before_links_were_in_the_name()
+    third = "V" * 22
+    blob = archive([("catalogue-shares/share-7.pdf", THEIRS), ("catalogue-shares/share-8.pdf", b"%PDF-1.4 a third")],
+                   catalogueShares=[second(id=7, pdf_file="share-7.pdf"),
+                                    share_row(id=8, token_hash=cs.hash_token(third), pdf_file="share-8.pdf")])
+    seen = []
+    real = backup._Swap.put
+
+    def put(self):
+        real(self)
+        seen.append((pdf(TOKEN).content, pdf(OTHER).content))
+
+    monkeypatch.setattr(backup._Swap, "put", put)
+    assert backup.restore(blob, "test")["refused"] == 0
+    assert seen == [(MINE, THEIRS)]
+    assert pdf(TOKEN).status_code == 404
+    assert pdf(OTHER).content == THEIRS and pdf(third).content == b"%PDF-1.4 a third"
+    assert len(documents()) == 2                          # the ones from before are gone
+
+
+def test_documents_from_before_links_were_in_the_name_still_belong_to_their_share(two):
+    before_links_were_in_the_name()
+    assert pdf(TOKEN).content == MINE and pdf(OTHER).content == THEIRS
+    blob, manifest = backup.create()
+    assert manifest["refused"] == manifest["missing"] == 0
+    cs.cleanup(grace=0)
+    assert len(documents()) == 2
+    assert backup.restore(blob, "test")["refused"] == 0
+    assert documents() == {SEVEN: MINE, EIGHT: THEIRS}
+    assert pdf(TOKEN).content == MINE and pdf(OTHER).content == THEIRS
+    before_links_were_in_the_name()
+    cs.revoke(7, "test")
     assert documents() == {"share-8.pdf": THEIRS}
+
+
+# ---------------- what a restored document says ----------------
+
+def test_a_restored_document_that_states_a_price_is_not_published(stores):
+    clean, priced = drawn("Bottle", "24 units"), drawn("Bottle", "SAR 45")
+    info = backup.restore(archive(
+        [("catalogue-shares/share-7.pdf", priced), ("catalogue-shares/share-8.pdf", clean)],
+        catalogueShares=[share_row(), second()]), "test")
+    assert info["refused"] >= 1
+    assert pdf(TOKEN).status_code == 404 and documents() == {EIGHT: clean}
+    assert TestClient(app).get(f"/catalogue/{TOKEN}").status_code == 200
+
+
+@pytest.mark.parametrize("body", [
+    b"%PDF-1.4 " + b"1 0 obj << >> stream\n" * 200_000,
+    b"%PDF-1.4 1 0 obj << >>stream\n" + zlib.compress(b"BT " * 5_000_000) + b"\nendstream",
+    b"%PDF-1.4 " + (b"1 0 obj << >>stream\n" + zlib.compress(b"\0" * 60_000_000) + b"\nendstream\n") * 40,
+], ids=["never closed", "a block never closed", "unpacks to gigabytes"])
+def test_a_document_made_to_waste_time_does_not(stores, body):
+    began = time.monotonic()
+    backup.restore(archive([("catalogue-shares/share-7.pdf", body)],
+                           catalogueShares=[share_row()]), "test")
+    assert time.monotonic() - began < 6
 
 
 # ---------------- only what a visitor may read ----------------
@@ -197,7 +280,7 @@ def test_a_restored_snapshot_keeps_the_public_fields_and_loses_the_rest(stores):
 
 
 def test_a_snapshot_already_in_the_database_is_read_the_same_way(stores):
-    cs.restore_state([share_row()], [], "test")
+    put_shares([share_row()])
     put_in_database(7, snapshot=snapshot([{**PUBLIC, **SECRETS}], costs=1))
     assert leaked(answers()) == []
 
@@ -210,12 +293,13 @@ def test_a_snapshot_already_in_the_database_is_read_the_same_way(stores):
     snapshot([{**PUBLIC, "stockFigure": "SAR 45"}]),
     snapshot([{**PUBLIC, "stockText": "SAR 45"}]),
     snapshot([{**PUBLIC, "stockLabel": "Retail price 45"}]),
+    snapshot([{**PUBLIC, "name": "Bottle price (Jasani) 45"}]),     # a price once the name is out
     snapshot([PUBLIC], title="Everything at SAR 45"),
 ])
 def test_a_snapshot_that_states_a_price_is_not_published(stores, raw):
     info = backup.restore(archive(catalogueShares=[share_row(snapshot=raw)]), "test")
     assert info["refused"] == 1 and cs.listing() == []
-    cs.restore_state([share_row()], [], "test")
+    put_shares([share_row()])
     put_in_database(7, snapshot=raw)
     assert "45" not in answers()
 
@@ -249,7 +333,7 @@ def test_a_number_given_to_another_client_does_not_open_the_first_ones_catalogue
     """Another process of the same server restored a backup: this one still
     remembers what number 7 used to be."""
     first = snapshot([{**PUBLIC, "name": "Made for the first client"}])
-    cs.restore_state([share_row(snapshot=first)], [], "test")
+    put_shares([share_row(snapshot=first)])
     assert "first client" in answers()
     with aa._lock:
         aa._connect().execute("UPDATE catalogue_shares SET token_hash=?, snapshot=?",

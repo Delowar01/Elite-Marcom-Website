@@ -25,7 +25,7 @@ from server import collections as co
 from server import config, content, jobs, media
 from server.main import app
 
-from tests.backup_helpers import GLB, PDF, WEBP, asset_name, library_name, photo
+from tests.backup_helpers import GLB, PDF, WEBP, asset_name, library_name, photo, put_shares
 from tests.test_backup_restore import (SVG, TOKEN, archive, content_rows, seed_content,  # noqa: F401
                                        share_row, signed_in, snap, stores)
 
@@ -123,13 +123,16 @@ def test_a_library_larger_than_one_file_comes_back_on_a_new_server(stores, monke
     seed_content()
     picture = photo(1000)
     put(cs.assets_dir() / asset_name(picture), picture)
-    put(cs.pdf_dir() / "share-7.pdf", PDF)
-    cs.restore_state([snap(img=[asset_name(picture)[:-5]])], [], "test")
+    put(cs.pdf_dir() / cs.pdf_name(share_row()), PDF)
+    put_shares([{**snap(img=[asset_name(picture)[:-5]]), "pdf_file": cs.pdf_name(share_row())}])
     before = held(stores)
     c, head = signed_in()
     made = make(c, head)
     parts = fetch(c, made)
     assert len(parts) == 2
+    names = [part["name"] for part in made["parts"]]
+    stamp = re.fullmatch(r"elite-marcom-backup-(\d{8}-\d{4})-file-1-of-2\.zip", names[0])[1]
+    assert names[1] == f"elite-marcom-backup-{stamp}-file-2-of-2.zip"
     # with room for what a form adds around a file, behind a proxy set to 80 MB
     assert max(map(len, parts)) < 80 * MB - 64 * 1024 < backup.MAX_RESTORE_BYTES
     assert sum(map(len, parts)) > 84 * MB
@@ -191,12 +194,12 @@ def test_real_photographs_through_the_real_uploader(stores, small):
 def test_one_file_larger_than_a_whole_part_is_cut_and_joined(stores, small):
     """A 500-product catalogue at high quality is larger than one part."""
     document = PDF + os.urandom(2_900_000)
-    put(cs.pdf_dir() / "share-7.pdf", document)
-    cs.restore_state([share_row()], [], "test")
+    put(cs.pdf_dir() / cs.pdf_name(share_row()), document)
+    put_shares([share_row(pdf_file=cs.pdf_name(share_row()))])
     c, head = signed_in()
     blobs = fetch(c, make(c, head))
     assert len(blobs) == 4
-    (cs.pdf_dir() / "share-7.pdf").unlink()
+    (cs.pdf_dir() / cs.pdf_name(share_row())).unlink()
     assert [send(c, head, b).json()["refused"] for b in blobs][-1] == 0
     assert TestClient(app).get(f"/catalogue/{TOKEN}/pdf").content == document
 
@@ -209,12 +212,12 @@ def test_more_text_than_one_part_may_hold_is_spread_over_several(stores, small, 
     rows = [share_row(id=n, token_hash=cs.hash_token(str(n)), pdf_file="", allow_pdf=0,
                       snapshot=json.dumps({"products": [{"name": "Bottle", "desc": "x" * 9_000}]}))
             for n in range(1, 13)]
-    cs.restore_state(rows, [], "test")
+    put_shares(rows)
     before = held(stores)
     c, head = signed_in()
     blobs = fetch(c, make(c, head))
     assert len(blobs) >= 3
-    cs.restore_state([], [], "test")
+    put_shares([])
     assert [send(c, head, b).json()["refused"] for b in blobs][-1] == 0
     assert held(stores) == before
 
@@ -248,7 +251,7 @@ def test_nothing_the_panel_owns_is_left_out(stores):
 
 
 def test_a_file_that_has_gone_from_the_server_is_reported(stores):
-    cs.restore_state([snap(img=["a" * 64])], [], "test")
+    put_shares([{**snap(img=["a" * 64]), "pdf_file": ""}])
     assert backup.create()[1]["missing"] == 1
 
 

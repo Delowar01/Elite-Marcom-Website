@@ -8,7 +8,8 @@
   function esc(s) {
     var d = document.createElement("div");
     d.textContent = String(s == null ? "" : s);
-    return d.innerHTML;
+    // innerHTML leaves quotes alone, and most of these end up in an attribute
+    return d.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
   /* One date format across the panel. The browser default gave
      "8/15/2026, 1:06:46 PM" — a US ordering with seconds nobody needs, beside
@@ -236,7 +237,8 @@
     return Array.prototype.reduce.call(files, function (before, f, i) {
       return before.then(function (go) { return go === false ? false : work(f, i); });
     }, Promise.resolve(true)).catch(function () {
-      toast("The upload was interrupted. Nothing was changed; please try again.", true);
+      toast("The connection was lost before an answer came. Open this screen again to see where " +
+        "things stand; sending the same files once more is safe.", true);
     });
   }
   function backupRow(b) {
@@ -244,7 +246,7 @@
     return '<div class="admin-inline-note" style="margin-top:12px;"><p>Backup of ' + esc(when(b.createdAt)) +
       ", " + esc(fmtBytes(b.bytes)) + (n > 1 ? " in " + n + " files. A restore needs all of them." : ".") +
       (b.missing ? " " + esc(b.missing) + " picture or document files were already missing on the server." : "") +
-      (b.refused ? " " + esc(b.refused) + " saved entries are damaged and could not be restored from it." : "") +
+      (b.refused ? " " + esc(b.refused) + " of its entries would be left out by a restore: not something the panel could have saved." : "") +
       '</p><div class="admin-actions" style="margin-top:6px;">' + b.parts.map(function (p) {
         return '<a class="btn btn--ghost btn--small" href="' + esc(p.url) + '" download="' + esc(p.name) + '">Download ' +
           (n > 1 ? "file " + esc(p.part) + " of " + n : "backup") + " (" + esc(fmtBytes(p.bytes)) + ")</a>";

@@ -24,7 +24,7 @@ from server import analytics, backup, catalogue_share as cs
 from server import config, content, media, security
 from server.main import app
 
-from tests.backup_helpers import GLB, PNG, WEBP, asset_name, photo
+from tests.backup_helpers import GLB, PNG, WEBP, asset_name, photo, put_shares
 
 PASSWORD = "correct-horse-battery"
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path d="M0 0h9v9z"/></svg>'
@@ -196,12 +196,12 @@ def test_a_share_row_already_in_the_database_cannot_reach_out_either(stores):
     """The restore refuses it, and the reader does not depend on that."""
     secret = stores / "secret.env"
     secret.write_text("KEY=1")
-    cs.restore_state([share_row()], [], "test")
+    put_shares([share_row()])
     with aa._lock:
         aa._connect().execute("UPDATE catalogue_shares SET pdf_file=?", (str(secret),))
         aa._connect().commit()
     assert TestClient(app).get(f"/catalogue/{TOKEN}/pdf").status_code == 404
-    assert str(secret) not in json.dumps(cs.backup_state()["pdfs"])
+    assert str(secret) not in json.dumps([str(p) for p in cs.backup_state(*cs.stored())["pdfs"]])
     cs.revoke(7, "test")
     assert secret.read_text() == "KEY=1"
 
@@ -422,7 +422,7 @@ def test_a_row_of_the_wrong_shape_is_left_out_and_counted(stores, data):
 
 
 def test_a_share_already_stored_in_the_wrong_shape_does_not_stop_a_backup(stores):
-    cs.restore_state([share_row()], [], "test")
+    put_shares([share_row()])
     with aa._lock:
         aa._connect().execute("UPDATE catalogue_shares SET snapshot=?", ('{"products":[1]}',))
         aa._connect().commit()
@@ -503,11 +503,11 @@ def test_a_symlink_in_a_store_is_neither_served_nor_carried(stores):
     secret = stores / "secret.txt"
     secret.write_text("TOPSECRET")
     digest = "a" * 64
-    for path in (cs.pdf_dir() / "share-7.pdf", cs.assets_dir() / f"{digest}.webp",
+    for path in (cs.pdf_dir() / "share-7.pdf", cs.pdf_dir() / cs.pdf_name(share_row()), cs.assets_dir() / f"{digest}.webp",
                  media.MEDIA_DIR / "0123456789abcdef.webp", media.OVERRIDES_DIR / "assets" / "x.png"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.symlink_to(secret)
-    cs.restore_state([snap(img=[digest])], [], "test")
+    put_shares([snap(img=[digest])])
     c = TestClient(app)
     for url in (f"/catalogue/{TOKEN}/pdf", f"/catalogue/{TOKEN}/i/{digest}.webp",
                 "/media/0123456789abcdef.webp", "/assets/x.png"):
@@ -559,14 +559,14 @@ def test_a_real_backup_round_trips_every_store(stores):
         media.OVERRIDES_DIR / "pdf-logo.png": PNG,
         media.OVERRIDES_DIR / media.GLB_TARGET: GLB,
         cs.assets_dir() / asset_name(WEBP): WEBP,
-        cs.pdf_dir() / "share-7.pdf": b"%PDF-1.4 the document",
+        cs.pdf_dir() / cs.pdf_name(share_row()): b"%PDF-1.4 the document",
     }
     for path, body in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
     digest = asset_name(WEBP)[:-5]
     snapshot = json.dumps({"products": [{"name": "Bottle", "img": [digest]}]})
-    cs.restore_state([share_row(snapshot=snapshot)], [{"url_key": "a" * 64, "hash": digest}], "test")
+    put_shares([share_row(snapshot=snapshot, pdf_file=cs.pdf_name(share_row()))], [{"url_key": "a" * 64, "hash": digest}])
 
     blob, _ = backup.create()
     for path in files:
@@ -619,7 +619,7 @@ def test_what_the_site_ships_with_and_what_the_panel_saves_both_come_back(stores
 
 
 def test_a_backup_from_before_shared_catalogues_leaves_live_links_alone(stores):
-    cs.restore_state([share_row()], [], "test")
+    put_shares([share_row()])
     info = backup.restore(archive(content=[]), "test")
     assert info["sharesUntouched"] is True
     assert TestClient(app).get(f"/catalogue/{TOKEN}").status_code == 200

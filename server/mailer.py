@@ -219,7 +219,7 @@ def _valid_email(value: str) -> bool:
 
 
 def _clean_general(field: str, value) -> str:
-    value = re.sub(r"[\r\n\t]", " ", str(value or "")).strip()[:300]
+    value = re.sub(r"[\r\n\t]", " ", str(value or "")).strip()[:300].rstrip()
     if field in ("fromEmail", "replyTo", "contactEmail"):
         if not _valid_email(value):
             raise MailError(f"Please provide a valid email address for {field}.")
@@ -274,7 +274,7 @@ def _clean_form_field(form_key: str, field: str, value):
             raise MailError("The button link must be an https:// address.")
         text = text[:300]
     elif field in ("internalSubject", "customerSubject"):
-        text = re.sub(r"[\r\n]", " ", text).strip()[:200]
+        text = re.sub(r"[\r\n]", " ", text).strip()[:200].rstrip()
         if not text:
             raise MailError("Subjects cannot be empty.")
     else:

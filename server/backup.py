@@ -34,7 +34,9 @@ about to replace and keeps the old files (`_Swap`), then moves the new files
 into place and commits the database, and the commit is what decides. Cut off
 before it, the next start of the server puts the old files back; cut off after
 it, there is nothing to undo. Between the first file and the commit, normally
-well under a second, a visitor can be served a new picture on an old page.
+well under a second, a visitor can be served the backup's artwork or rental
+list on a page from before it. Not another client's catalogue: a picture is
+named after its content and a document after its link.
 """
 from __future__ import annotations
 
@@ -152,7 +154,8 @@ def _collect() -> tuple[dict, list[tuple[str, Path]], dict]:
         data["publishes"] = [dict(r) for r in db.execute(
             "SELECT id, ts, by, pages FROM publishes ORDER BY id DESC LIMIT 20")]
         data["rentals"] = content.rentals_load()[0]
-        shares = share_mod.backup_state()
+        stored = share_mod.stored()
+    shares = share_mod.backup_state(*stored)
     data["catalogueShares"] = shares["shares"]
     data["catalogueAssets"] = shares["assets"]
 
@@ -169,7 +172,7 @@ def _collect() -> tuple[dict, list[tuple[str, Path]], dict]:
     # content-addressed, so ten shares naming one photograph write it once
     files += [(f"catalogue-assets/{digest}.webp", share_mod.asset_path(digest))
               for digest in shares["files"]]
-    files += [(f"catalogue-shares/{name}", share_mod.pdf_dir() / name) for name in shares["pdfs"]]
+    files += [(f"catalogue-shares/{name}", path) for name, path in shares["pdfs"]]
     return data, files, shares
 
 
@@ -572,20 +575,34 @@ def _starts(pieces: list) -> bytes:
 
 
 def _documents(members: dict[str, list]) -> set[str]:
-    """The shared catalogues' documents that are here, whole, and documents."""
+    """The shared catalogues' documents that are here, whole, and what we
+    would have made: a client opens one straight from the link, so it is held
+    to the same last check as a new one."""
+    from . import catalogue
+
+    def ours(pieces: list) -> bool:
+        if not _starts(pieces).startswith(b"%PDF-"):
+            return False
+        try:
+            catalogue.assert_price_free(b"".join(_content_of(pieces)))
+        except catalogue.CatalogueError:
+            return False
+        return True
+
     prefix = "catalogue-shares/"
     return {name[len(prefix):] for name, pieces in members.items()
-            if name.startswith(prefix) and _starts(pieces).startswith(b"%PDF-")}
+            if name.startswith(prefix) and ours(pieces)}
 
 
-def _plan_files(members: dict[str, list], owned: set[str], lapsed: set[str]
+def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str]
                 ) -> tuple[list[tuple[Path, list]], int, int, int]:
     """Where each file may go: (writes, library files, share files, refused).
 
     A name is checked against what its store can hold, not against what it
     must not be — a 16-hex picture, a 64-hex picture, a document some share in
     this same backup owns, a piece of replaceable artwork — then still has to
-    land inside it, and the file has to be what the name says.
+    land inside it, and the file has to be what the name says. `owned` is what
+    each document is called on this server.
     """
     import hashlib
 
@@ -633,7 +650,9 @@ def _plan_files(members: dict[str, list], owned: set[str], lapsed: set[str]
         if prefix == "catalogue-shares/" and rel in lapsed:
             continue
         base, allowed = stores[prefix] if prefix else (None, None)
-        target = _under(base, rel) if prefix and allowed(rel, pieces) else None
+        target = None
+        if prefix and allowed(rel, pieces):
+            target = _under(base, owned[rel] if prefix == "catalogue-shares/" else rel)
         if target is None:
             refused += 1
             continue
@@ -803,13 +822,16 @@ class _Plan:
         now = time.time()
         #: ran out since the backup was made: nothing is wrong, and there is
         #: no reason to put a copy of that catalogue back on the server
-        lapsed = {r["pdf_file"] for r in self.shares or []
-                  if r["pdf_file"] and not share_mod.is_live(r, now)}
+        lapsed = set()
         for r in self.shares or []:
-            if r["pdf_file"] in lapsed:
+            if r["pdf_file"] and not share_mod.is_live(r, now):
+                lapsed.add(r["pdf_file"])
                 r["pdf_file"], r["pdf_bytes"] = "", 0
-        self.documents = owned - lapsed
-        self.writes, self.library, self.shared, files = _plan_files(members, self.documents, lapsed)
+        self.writes, self.library, self.shared, files = _plan_files(
+            members, {member: name for member, name in owned.items() if name not in lapsed},
+            {member for member, name in owned.items() if name in lapsed})
+        #: every document a share has once this is restored, by its name here
+        self.documents = set(owned.values()) - lapsed
         self.refused = rows + unsafe + broken + files
 
 
@@ -1062,6 +1084,9 @@ def _apply(plan: _Plan) -> None:
             if plan.inventory is not None:
                 files.add(content.RENTAL_RUNTIME, [plan.inventory])
             files.ready()
+            # before the lock: this takes as long as the disk does, and every
+            # page that counts a view would wait for it
+            files.put()
             with aa._lock:
                 conn = aa._connect()
                 try:
@@ -1076,7 +1101,6 @@ def _apply(plan: _Plan) -> None:
                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
                         " updated_at=excluded.updated_at",
                         (MARKER, json.dumps(files.folder.name), int(time.time())))
-                    files.put()
                     conn.commit()
                 except BaseException:
                     conn.rollback()
@@ -1098,7 +1122,7 @@ def _apply(plan: _Plan) -> None:
 def _after_commit(plan: _Plan) -> None:
     """The website is the backup's from here on. What is left is to forget what
     was remembered about the old one, and its documents: they were made for
-    other links, and a number they carry may now be somebody else's."""
+    links that no longer answer."""
     from . import catalogue_share as share_mod
 
     share_mod.forget_all()

@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import adminauth as aa
-from . import blocks, config, security
+from . import blocks, config, maintenance, security
 
 router = APIRouter()
 
@@ -2531,7 +2531,12 @@ async def admin_rental_import_validate(
                 zip_images = ri.ZipImages(zip_bytes)
         products, _ = content.rentals_load()
         resolver = ri._Resolver(zip_images, session["email"])
-        results = ri.validate_rows(rows, products, resolver, options)
+        with maintenance.writing():           # it stores the pictures it finds
+            results = ri.validate_rows(rows, products, resolver, options)
+    except maintenance.Busy as exc:
+        if zip_images is not None:
+            zip_images.close()
+        raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "30"})
     except Exception as exc:
         if zip_images is not None:
             zip_images.close()
@@ -2799,10 +2804,9 @@ def _backup_error(exc: Exception) -> HTTPException:
 
 
 def _backup_name(info: dict, part: int) -> str:
-    from . import exports
-
     several = f"-file-{part}-of-{info['parts']}" if info["parts"] > 1 else ""
-    return exports.export_filename("zip", info["createdAtHuman"][:10] + several, prefix="backup")
+    made = time.strftime("%Y%m%d-%H%M", time.localtime(info["createdAt"]))
+    return f"elite-marcom-backup-{made}{several}.zip"
 
 
 def _backup_view(info: dict) -> dict:

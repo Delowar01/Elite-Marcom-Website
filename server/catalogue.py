@@ -1971,7 +1971,36 @@ def assert_price_free(pdf: bytes) -> None:
             raise CatalogueError(f"a price indicator reached the catalogue: {word!r}")
 
 
-def _decode_stream(chunk: bytes) -> bytes:
+def _between(data: bytes, opening, closing):
+    """(where it opens, what is inside) for every opening and the closing that
+    follows it. One pass, whatever the bytes are: a document can come out of
+    an uploaded backup, and `opening(.*?)closing` would read it to its end
+    again for every opening that is never closed."""
+    at = 0
+    while (first := opening.search(data, at)) and (last := closing.search(data, first.end())):
+        yield first.start(), data[first.end():last.start()]
+        at = last.end()
+
+
+#: What the page descriptions of one document may unpack to. Five hundred
+#: products come to 2 or 3 MB; this is only here so that a file made
+#: to unpack to gigabytes is refused instead of read.
+MAX_TEXT_BYTES = 128 * 1024 * 1024
+
+
+def _inflate(data: bytes, room: int) -> bytes:
+    import zlib
+
+    reader = zlib.decompressobj()
+    out = reader.decompress(data, room + 1)
+    if len(out) > room:
+        raise CatalogueError("the document is too large to check")
+    if not reader.eof:
+        raise zlib.error("incomplete")
+    return out
+
+
+def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
     """Flate, or ASCII85 over Flate — whichever this document carries.
 
     `exports` asks reportlab for binary streams, so page text is plain Flate
@@ -1982,7 +2011,6 @@ def _decode_stream(chunk: bytes) -> bytes:
     through to zlib rather than giving up on it.
     """
     import base64
-    import zlib
 
     body = chunk.strip()
     if body.startswith(b"Gb") or body.endswith(b"~>"):
@@ -1992,7 +2020,9 @@ def _decode_stream(chunk: bytes) -> bytes:
             body = chunk
     for attempt in (body, chunk):
         try:
-            return zlib.decompress(attempt)
+            return _inflate(attempt, room)
+        except CatalogueError:
+            raise
         except Exception:
             continue
     return body
@@ -2005,7 +2035,8 @@ _NOT_TEXT = re.compile(rb"/Subtype\s*/Image|/DCTDecode|/JPXDecode|/CCITTFax"
                        rb"|/FontFile|/Type\s*/(?:Font|Metadata|XRef)", re.S)
 #: Drawn text lives between BT and ET. Nothing else in a content stream is a
 #: string a reader sees.
-_TEXT_BLOCK = re.compile(rb"\bBT\b(.*?)\bET\b", re.S)
+_TEXT_BLOCK = re.compile(rb"\bBT\b"), re.compile(rb"\bET\b")
+_STREAM = re.compile(rb"stream\r?\n"), re.compile(rb"endstream")
 _PDF_STRING = re.compile(rb"\((?:\\.|[^\\()])*\)", re.S)
 
 
@@ -2036,8 +2067,9 @@ def extract_text(pdf: bytes) -> str:
     very failure this function was rewritten to stop.
     """
     out: list[str] = []
-    for match in re.finditer(rb"stream\r?\n(.*?)endstream", pdf, re.S):
-        head = pdf[max(0, match.start() - 2500):match.start()]
+    room = MAX_TEXT_BYTES
+    for start, data in _between(pdf, *_STREAM):
+        head = pdf[max(0, start - 2500):start]
         if not head.rstrip().endswith(b">>"):
             continue                          # not a stream keyword at all
         cut = head.rfind(b" obj")
@@ -2045,8 +2077,9 @@ def extract_text(pdf: bytes) -> str:
             head = head[cut:]
         if _NOT_TEXT.search(head):
             continue
-        chunk = _decode_stream(match.group(1))
-        for block in _TEXT_BLOCK.findall(chunk):
+        chunk = _decode_stream(data, room)
+        room -= len(chunk)
+        for _, block in _between(chunk, *_TEXT_BLOCK):
             for piece in _PDF_STRING.findall(block):
                 body = piece[1:-1]
                 body = re.sub(rb"\\([()\\])", rb"\1", body)
