@@ -113,7 +113,7 @@ _ALIASES = {
 
 
 def _norm_header(raw: str) -> str:
-    key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    key = re.sub(r"[\s\-]+", "_", str(raw or "")[:80].strip().lower())      # ours have up to 20
     key = re.sub(r"[^a-z0-9_]", "", key)
     if key in _ALIASES:
         return _ALIASES[key]
@@ -297,20 +297,23 @@ def _rows_from_xlsx(data: bytes) -> list[dict]:
             raise ImportError_(json.loads(out.read()))
         if code:
             raise ImportError_(too_much)
-        return [json.loads(line) for line in out]
+        names = json.loads(next(out))
+        return [dict(zip(names, json.loads(line))) for line in out]
 
 
 _REFUSED = 3
 
 
 def _reader() -> int:
-    """What that process does: a workbook in, a row of JSON for each line out,
-    or the sentence that says why not. Without its limits (on Windows, where
+    """What that process does: a workbook in; the names of the columns and then
+    each row out, a line of JSON each, or the sentence that says why not. Without its limits (on Windows, where
     there is no `resource`) it is still a process that can be stopped."""
     try:
         import resource
 
         resource.setrlimit(resource.RLIMIT_DATA, (SHEET_MAX_MEMORY, SHEET_MAX_MEMORY))
+        # a letter takes up to twelve bytes in JSON
+        resource.setrlimit(resource.RLIMIT_FSIZE, (13 * MAX_SHEET_BYTES, 13 * MAX_SHEET_BYTES))
         # should whoever waits for it be gone
         resource.setrlimit(resource.RLIMIT_CPU, (SHEET_MAX_S, SHEET_MAX_S))
     except ImportError:
@@ -321,8 +324,10 @@ def _reader() -> int:
     except ImportError_ as exc:
         print(json.dumps(str(exc)))
         return _REFUSED
+    # once, and not with every row, which is as wide as the first: it was filled up
+    print(json.dumps(list(rows[0]) if rows else []))
     for row in rows:
-        print(json.dumps(row))
+        print(json.dumps(list(row.values())))
     return 0
 
 

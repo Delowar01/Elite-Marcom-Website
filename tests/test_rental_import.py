@@ -845,7 +845,7 @@ def a_workbook(sheet: bytes = b"", strings: bytes = b"", styles: bytes = b"", mo
 
 
 def hostile(kind: str) -> bytes:
-    """8 to 700 KB each. The first ones took all the memory there is, the last two hours."""
+    """6 to 700 KB each. One sheet named 50,000 times took hours, and the others all the memory there is."""
     book = zipfile.ZipFile(io.BytesIO(a_workbook())).read("xl/workbook.xml")
     return a_workbook(**{
         "styles": lambda: dict(styles=b"<a/>" * 600_000),
@@ -854,13 +854,16 @@ def hostile(kind: str) -> bytes:
         "begins like a picture": lambda: dict(more={"xl/theme/theme1.xml": b"\x89PNG\r\n\x1a\n" + bytes(300 * MB)}),
         "styles that call themselves a sheet": lambda: dict(more={"xl/styles.xml": (
             b"<worksheet %s><cellXfs>" % MAIN + b"<xf/>" * 600_000 + b"</cellXfs></worksheet>")}),
+        "names of 2,000 letters": lambda: dict(
+            sheet=b"<row>" + b"".join(b'<c t="inlineStr"><is><t>%d%s</t></is></c>' % (n, b"a" * 2000) for n in range(250))
+            + b"</row>" + (b"<row>" + b"<c><v>1</v></c>" * 250 + b"</row>") * 2000),
         "one sheet named 50,000 times": lambda: dict(sheet=b"<row><c><v>1</v></c></row>" * 500, more={
             "xl/workbook.xml": re.sub(rb"(<sheet [^>]*/>)", rb"\1" * 25_000, book)}),
     }[kind]())
 
 
 @pytest.mark.parametrize("kind", ["styles", "attributes", "one row", "begins like a picture",
-                                  "styles that call themselves a sheet", "one sheet named 50,000 times"])
+                                  "styles that call themselves a sheet", "names of 2,000 letters", "one sheet named 50,000 times"])
 def test_a_workbook_cannot_take_more_than_its_own_process_may(tmp_path, kind):
     """There is always one more way to make openpyxl take everything: three
     rounds of rules for what a workbook may hold were each got round. So it
@@ -886,8 +889,32 @@ def test_a_workbook_cannot_take_more_than_its_own_process_may(tmp_path, kind):
                           capture_output=True, text=True, timeout=40,
                           env={**os.environ, "EM_RUNTIME_DIR": str(tmp_path / "rt")})
     here, there, seconds, said = done.stdout.split(" ", 3)
-    assert int(here) < 20 and int(there) < 230 and int(seconds) < 12, done.stdout
-    assert "holds too much" in said or said == "1\n", "refused, or read within the limits"
+    assert int(here) < (60 if said == "2000\n" else 20) and int(there) < 230 and int(seconds) < 12, done.stdout
+    assert "holds too much" in said or said in ("1\n", "2000\n"), "refused, or read within the limits"
+
+
+def test_the_name_of_a_column_is_not_repeated_at_any_length():
+    """The preview names four columns it does not know in every row: of
+    100,000 letters each that was 800 MB, out of a CSV of 400 KB."""
+    names = [f"{c}{'x' * 5000}" for c in "abcd"]
+    rows = [{**base_row(id=f"rent-long-{n}"), **dict.fromkeys(names, "1")} for n in range(50)]
+    res = validate(sheet_csv(rows, columns=[*rows[0]]))
+    assert res.json()["summary"]["create"] == 50 and "not recognised" in res.text
+    assert len(res.content) < 50_000
+
+
+def test_nor_can_what_is_read_fill_the_disk(tmp_path):
+    code = """if True:
+        import sys
+        from server import rental_import as ri
+        ri.MAX_SHEET_BYTES = 100_000
+        ri._workbook_rows = lambda data: [{"_row": 1, "a": "x" * 1000}] * 10_000
+        sys.exit(ri._reader())
+    """
+    with open(tmp_path / "out", "wb") as out:
+        done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=out,
+                              stderr=subprocess.DEVNULL, timeout=40)
+    assert done.returncode and 0 < (tmp_path / "out").stat().st_size <= 1_300_000
 
 
 def test_a_workbook_that_cannot_be_read_at_all_says_so(monkeypatch):
