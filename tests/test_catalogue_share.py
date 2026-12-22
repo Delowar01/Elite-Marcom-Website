@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import json
 import pathlib
+import re
 import time
 import zipfile
 
@@ -1140,3 +1141,30 @@ def test_the_viewer_is_not_offered_to_search_engines():
     # never Disallow it: a page that is never fetched is a page whose noindex
     # is never read
     assert "catalogue" not in robots.lower()
+
+
+def test_what_the_viewer_hides_is_really_off_the_page():
+    """A class that sets `display` outranks the browser's own rule for the
+    `hidden` attribute. That is how a link made without a PDF still offered
+    one, and how "Show more products" stayed under a finished list."""
+    html = (config.PUBLIC_DIR / "catalogue-view.html").read_text(encoding="utf-8")
+    css = (config.PUBLIC_DIR / "catalogue-view.css").read_text(encoding="utf-8")
+    rules = re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", css, flags=re.S))
+
+    def display(classes: set[str]) -> str:
+        """The declaration that wins for a hidden element with these classes."""
+        best = ((-1, -1), "none")               # the browser's own rule: weakest
+        for order, (selectors, body) in enumerate(rules):
+            value = re.search(r"(?:^|;)\s*display:\s*([\w-]+)", body)
+            for selector in selectors.split(",") if value else ():
+                own = re.sub(r"^(?:body)?\.cv\s+", "", selector.strip())
+                if (re.fullmatch(r"(?:\.[\w-]+|\[hidden\])+", own)
+                        and set(re.findall(r"\.([\w-]+)", own)) <= classes):
+                    weight = len(re.findall(r"\.[\w-]+|\[hidden\]", selector))
+                    best = max(best, ((weight, order), value[1]))
+        return best[1]
+
+    hidden = {found["id"]: display(set(found["cls"].split())) for found in re.finditer(
+        r'<\w+ class="(?P<cls>[^"]+)"[^>]*? id="(?P<id>[\w-]+)"[^>]*? hidden>', html)}
+    assert set(hidden) == {"cv-pdf", "cv-chips", "cv-empty", "cv-more", "cv-fail"}
+    assert {name: value for name, value in hidden.items() if value != "none"} == {}

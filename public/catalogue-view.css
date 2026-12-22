@@ -48,6 +48,10 @@ body.cv {
 
 img { max-width: 100%; }
 
+/* The viewer shows and hides by the `hidden` attribute, and any class below
+   that sets `display` outranks the browser's own rule for it. */
+.cv [hidden] { display: none; }
+
 .cv-sr {
   position: absolute; width: 1px; height: 1px; overflow: hidden;
   clip-path: inset(50%); white-space: nowrap;
