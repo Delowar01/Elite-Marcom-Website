@@ -1317,8 +1317,8 @@ documentation). Non-negotiable rules from it:
   - **What is done with has to be gone.** An error keeps every step it came
     through and what each was reading, so what the panel calls in `backup.py`
     is `@_forgotten`: twelve refusals of a file of 112 KB ended the server.
-    `main._give_back_memory` has the C library return large blocks at once
-    and not keep them for the next time.
+    `server/memory.py` has the C library return what it would keep for the
+    next time: large blocks at once, the rest after each of those three.
   - **Nothing in it is trusted** — not a member name and not a row. `_load`
     checks the size, the expanded size, the checksums and the shape;
     `_plan_files` gives every member a place through `_under` (or refuses it)

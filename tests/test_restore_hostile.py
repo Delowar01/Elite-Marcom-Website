@@ -729,17 +729,17 @@ TOO_LONG = {**TEXT, "value": "x" * (backup.MAX_ROW + MB)}
 
 
 @pytest.mark.parametrize("row", [TOO_LONG, '{"a": tru' + " " * 2 * MB], ids=["too long", "not JSON"])
-@pytest.mark.parametrize("how", ["inspect", "restore", "over the web"])
+@pytest.mark.parametrize("how", ["inspect", "restore", "web inspect", "web restore"])
 def test_a_backup_that_was_refused_is_forgotten(stores, how, row):
     """An error keeps every step it came through, and those the text they were
     reading. A file of 112 KB, refused twelve times, ended the server."""
     seed_content()
     blob = archive(content=[row]) if row is TOO_LONG else in_one('{"content": [' + row)
-    if how == "over the web":
+    if how.startswith("web "):
         c, head = signed_in()
 
         def ask():
-            assert send(c, head, blob, "inspect").status_code == 400
+            assert send(c, head, blob, how[4:]).status_code == 400
     else:
         def ask():
             with pytest.raises(backup.BackupError):
@@ -773,6 +773,40 @@ def in_one(data: str) -> bytes:
         z.writestr("manifest.json", '{"version": 1}')
         z.writestr("data.json", data)
     return buf.getvalue()
+
+
+@pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="this is about its memory")
+def test_and_so_does_what_was_in_small_pieces(tmp_path):
+    """Fifty thousand names are not one large block. Each thread that had read
+    such a file kept 40 to 70 MB, and the panel's work goes to any of forty."""
+    names = [f"media/{n:05d}\U0001f600" + "a" * 103 for n in range(20_000)]
+    (tmp_path / "b.zip").write_bytes(archive([(name, b"") for name in names]))
+    code = """if True:
+        import re, sys, threading
+        import server.main
+        from server import backup
+
+        def used():
+            return int(re.search(r"RssAnon:\\s+(\\d+)", open("/proc/self/status").read())[1]) // 1024
+
+        def check(turn, after):
+            turn.wait()
+            assert backup.inspect(open(sys.argv[1], "rb"))
+            after.set()
+            everybody.wait()                      # a thread that has ended gives its own back
+
+        everybody, was = threading.Barrier(7), used()
+        turns = [threading.Event() for _ in range(7)]
+        them = [threading.Thread(target=check, args=pair) for pair in zip(turns, turns[1:])]
+        [t.start() for t in them]
+        turns[0].set()
+        turns[-1].wait()
+        print(used() - was)
+        everybody.wait()
+    """
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "b.zip")], cwd=config.BASE_DIR,
+                          capture_output=True, text=True, timeout=100)
+    assert int(done.stdout) < 25, done.stderr
 
 
 def test_only_as_many_files_as_a_form_has(stores):

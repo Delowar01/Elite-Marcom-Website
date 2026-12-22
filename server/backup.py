@@ -74,7 +74,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, maintenance
+from . import config, maintenance, memory
 from .security import MAX_STRUCTURE, inside, json_loads, json_structure
 
 MB = 1024 * 1024
@@ -178,7 +178,8 @@ class BackupNotNow(BackupError):
 def _forgotten(work):
     """An error keeps every step it came through, and with them whatever they
     were reading, for as long as somebody has the error. What went wrong with a
-    backup is a sentence, so it leaves here without the rest."""
+    backup is a sentence, so it leaves here without the rest. And whether it
+    went well or not, what the work needed goes back."""
     @functools.wraps(work)
     def run(*args, **kwargs):
         try:
@@ -186,6 +187,8 @@ def _forgotten(work):
         except BackupError as exc:
             exc.__traceback__ = exc.__context__ = exc.__cause__ = None
             raise
+        finally:
+            memory.give_back()
     return run
 
 
