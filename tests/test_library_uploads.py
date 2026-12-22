@@ -155,6 +155,27 @@ def test_only_one_picture_is_in_memory_whoever_asks(monkeypatch):
     assert len(most) == 9 and max(most) == 1
 
 
+def test_nor_is_a_workbook_read_beside_it(monkeypatch):
+    """Each may need more than half of what there is: the process that reads
+    the workbook counts as well."""
+    held, begun, real = Held(monkeypatch, "_open_image"), threading.Event(), ri.subprocess.run
+
+    def run(*args, **kwargs):
+        begun.set()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ri.subprocess, "run", run)
+    picture = threading.Thread(target=media.replace_site_asset, args=(ARTWORK, png(), OWNER))
+    workbook = threading.Thread(target=ri.parse_sheet, args=(ri.template_xlsx(["Seating"]), "a.xlsx"))
+    picture.start()
+    assert held.begun.wait(5)
+    workbook.start()
+    assert not begun.wait(0.3)
+    held.go.set()
+    assert begun.wait(5)
+    picture.join(5), workbook.join(10)
+
+
 def test_a_restore_waits_for_a_picture_whose_browser_has_gone(monkeypatch):
     held = Held(monkeypatch)
 
@@ -224,6 +245,11 @@ def test_nobody_is_shown_half_a_file():
         assert upload(png("green"))["id"] == item["id"]
         assert Image.open(reading).size == (640, 400)
         assert os.fstat(reading.fileno()).st_nlink == 0, "another file has taken its place"
+    old, new = media.glb_upload(GLB, "old.glb")["file"], media.glb_upload(GLB + b"new" * 9, "new.glb")["file"]
+    media.glb_activate(old)
+    with open(media.OVERRIDES_DIR / media.GLB_TARGET, "rb") as reading:
+        media.glb_activate(new)
+        assert reading.read() == GLB
     with pytest.raises(OSError):
         media._put(media.GLB_DIR, b"there is a folder of that name")
     assert not [p for d in (media.MEDIA_DIR, media.OVERRIDES_DIR) for p in d.rglob("*.part")]

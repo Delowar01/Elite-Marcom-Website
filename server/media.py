@@ -13,13 +13,12 @@ import json
 import os
 import re
 import secrets
-import threading
 import time
 from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 
-from . import config
+from . import config, memory
 from .security import inside
 
 MEDIA_DIR = config.RUNTIME_DIR / "media"
@@ -61,9 +60,9 @@ MOST_PIXELS_JPEG = 60_000_000
 MOST_PASSES = 100            # of a JPEG; every one goes over the whole picture, and ten is usual
 
 
-# with a length after it, all but the first: not what stands for a byte 255 in the
-# picture, and not the marks inside a pass
-_MARKER = re.compile(rb"\xff([\x01-\xcf\xd8-\xfe])")
+# those with a length after them. Not what stands for a byte 255 in the picture, not
+# the marks inside a pass, and not one there is none of: libjpeg steps over these
+_MARKER = re.compile(rb"\xff([\xc0-\xcf\xd8-\xfe])")
 
 
 def _passes(data: bytes):
@@ -76,8 +75,7 @@ def _passes(data: bytes):
             return
         if marker == b"\xda":
             yield int.from_bytes(data[at + 2:at + 3], "big")
-        if marker != b"\x01":
-            at += int.from_bytes(data[at:at + 2], "big")
+        at += int.from_bytes(data[at:at + 2], "big")
 
 
 def _in_one_pass(im, data: bytes) -> bool:
@@ -135,14 +133,10 @@ def _encode(im, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
     return buf.getvalue()
 
 
-_one_picture = threading.Lock()
-
-
 def _as_we_keep_it(data: bytes, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
-    """An uploaded picture, encoded again. One at a time, whoever asks: it may
-    need half of the memory there is, and uploads and the check of an import
-    are on threads of their own."""
-    with _one_picture:
+    """An uploaded picture, encoded again. One at a time, whoever asks:
+    uploads and the check of an import are on threads of their own."""
+    with memory.one_at_a_time:
         return _encode(_open_image(data, max_dim), fmt, max_dim)
 
 
@@ -344,7 +338,7 @@ def library_usage() -> dict[str, list[dict]]:
             rows = out.setdefault(f, [])
             place = {"page": page, "pageLabel": labels.get(page, page), "what": what,
                      "href": _public_href(page) if href is None else href, "adminHref": admin_href}
-            if not any(r["what"] == what and r["page"] == page for r in rows):
+            if not any((r["what"], r["page"], r["adminHref"]) == (what, page, admin_href) for r in rows):
                 rows.append(place)
 
     conn = aa._connect()
@@ -583,7 +577,7 @@ def set_identity(slot: str, data: bytes, by: str) -> None:
         check_svg(data)
         _put(OVERRIDES_DIR / cfg["path"], data)
     elif cfg["kind"] == "favicon":
-        with _one_picture:
+        with memory.one_at_a_time:
             icons = _favicons(data)
         for rel, icon in icons.items():
             _put(OVERRIDES_DIR / rel, icon)
@@ -792,9 +786,7 @@ def glb_activate(file_name: str) -> None:
     src = GLB_DIR / Path(file_name).name
     if not src.is_file():
         raise MediaError("Unknown model version.")
-    target = OVERRIDES_DIR / GLB_TARGET
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(src.read_bytes())
+    _put(OVERRIDES_DIR / GLB_TARGET, src.read_bytes())
 
 
 def glb_reset() -> None:

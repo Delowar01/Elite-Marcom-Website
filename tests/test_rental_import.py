@@ -1443,10 +1443,18 @@ def test_a_jpeg_of_a_thousand_passes_is_not_decoded(monkeypatch):
     photo = io.BytesIO()
     Image.new("RGB", (640, 480)).save(photo, "JPEG", exif=b"Exif\0\0" + small + film)
     assert media._open_image(photo.getvalue() + film).size == (640, 480)
+    # one with marks inside its passes, to find the way again after a damaged part
+    marked = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(marked, "JPEG", restart_marker_blocks=1, progressive=True)
+    marked = marked.getvalue()
+    assert media._open_image(marked).size == (64, 64)
+    # of those, libjpeg steps over a mark that is none, and there is no length after it
+    last = marked[marked.rindex(b"\xff\xda"):-2]
+    hidden = marked[:-2] + b"\xff\x02\xff" + last * (60_000 // len(last)) + b"\xff\xd9"
     monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
     many = a_jpeg_in_passes((640, 480), "RGB", 1000)
     at = many.index(b"\xff\xda", many.index(b"\xff\xda") + 2)
-    for data in (many, many[:at] + b"\xff\xfe\x00\x04\xff\xd9" + many[at:]):      # an end that is none
+    for data in (many, hidden, many[:at] + b"\xff\xfe\x00\x04\xff\xd9" + many[at:]):      # an end that is none
         with pytest.raises(media.MediaError, match="ordinary JPEG"):
             media._open_image(data)
 

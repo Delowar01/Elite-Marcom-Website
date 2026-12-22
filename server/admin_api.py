@@ -1501,13 +1501,16 @@ def _media_err(exc: Exception) -> HTTPException:
     raise exc
 
 
-_one_upload = anyio.CapacityLimiter(1)
+_one_upload: anyio.CapacityLimiter | None = None
 
 
 async def _stored(file: UploadFile, work):
     """What `work` makes of the file, on a worker thread: the website goes on
     answering. One at a time. The others wait here, where that takes none of
     the threads the website needs, and before their file is read."""
+    global _one_upload
+    _one_upload = _one_upload or anyio.CapacityLimiter(1)     # not every version makes one before the server runs
+
     def store():
         try:
             # a request that is given up ends before its thread does

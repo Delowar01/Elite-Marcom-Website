@@ -8,8 +8,14 @@ from __future__ import annotations
 
 import ctypes
 import platform
+import threading
 
 _libc = ctypes.CDLL(None) if platform.libc_ver()[0] == "glibc" else None
+
+
+#: Held by whatever may need half of it: a picture while it is decoded, and a
+#: workbook while the process that reads it runs. Never for longer than that.
+one_at_a_time = threading.Lock()
 
 
 def large_blocks_go_back() -> None:

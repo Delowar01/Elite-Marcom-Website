@@ -1167,8 +1167,9 @@ documentation). Non-negotiable rules from it:
   visitor waited five seconds while three people uploaded photographs. One at
   a time: the others wait on the event loop, not on one of the threads the
   website needs. The thread holds `maintenance.writing()` itself and gives its
-  memory back. `media._one_picture` is held while a picture is decoded,
-  whoever asks, so an upload and an import check never have two in memory.
+  memory back. `memory.one_at_a_time` is held while a picture is decoded and
+  while the process that reads a workbook runs, whoever asks: two of those
+  together are more than there is.
   The website is read meanwhile, so write a file it shows with `media._put`,
   never `write_bytes`; a library file and its row are changed together, under
   `aa._lock`.

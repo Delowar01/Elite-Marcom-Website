@@ -284,7 +284,7 @@ def _rows_from_xlsx(data: bytes) -> list[dict]:
     too_much = ("That workbook holds too much. Please save only the sheet with the items, "
                 "or save it as CSV.")
     try:
-        with tempfile.TemporaryFile() as out:
+        with memory.one_at_a_time, tempfile.TemporaryFile() as out:
             code = subprocess.run([sys.executable, "-W", "ignore", "-m", "server.rental_import"],
                                   input=data, stdout=out, cwd=config.BASE_DIR,
                                   timeout=SHEET_MAX_S).returncode

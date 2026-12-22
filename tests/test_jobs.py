@@ -591,6 +591,13 @@ def test_a_picture_a_job_shows_cannot_be_deleted_from_the_library():
 
     live = make({"title": "Rigger", "location": "Riyadh, Saudi Arabia", "featuredImage": url}, status="published")
     draft = make({"title": "Welder", "location": "Riyadh, Saudi Arabia", "featuredImage": url})
+    # two of one title are two, and one that is closed has its page
+    twin = make({"title": "Welder", "location": "Riyadh, Saudi Arabia", "featuredImage": url}, status="published")
+    client.post(f"/api/admin/jobs/{twin['id']}/status", json={"status": "closed"}, headers=csrf())
+    assert {(p["adminHref"], p["href"]) for p in listed()["placed"][file]} == {
+        (f"#jobs/{live['id']}", f"/careers/{live['slug']}"), (f"#jobs/{draft['id']}", ""),
+        (f"#jobs/{twin['id']}", f"/careers/{twin['slug']}")}
+    client.post(f"/api/admin/jobs/{twin['id']}/delete", headers=csrf())
     places = {p["what"]: p for p in listed()["placed"][file]}
     assert places["Job post — Rigger"] == {
         "page": "careers", "pageLabel": "Careers", "what": "Job post — Rigger",
