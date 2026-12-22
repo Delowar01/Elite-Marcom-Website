@@ -818,12 +818,20 @@ documentation). Non-negotiable rules from it:
     server that made it earlier, and nothing else; a stored name is a string
     that can arrive in an uploaded backup. In a backup a document is always
     `share-<id>.pdf`, which every version of the panel can read. A restored
-    document goes through `assert_price_free` like a new one.
+    document goes through `assert_price_free` like a new one, which refuses
+    one it cannot read to the end and stops at `MAX_TEXT_BYTES` (16 MB; the
+    longest catalogue of 500 comes to 4). It reads a file somebody uploaded,
+    so keep it to one pass: no pattern with a `.*?` or a repeated group over
+    a whole stream.
   - **What a visitor may read is a list, not whatever is stored.** The public
     routes send `SNAPSHOT_FIELDS`, `PRODUCT_FIELDS` and `SPEC_LABELS` and
     nothing else, and the price check reads the record again on the way out. A
     snapshot that fails either is shown as an empty catalogue, never as it
-    stands.
+    stands. That reading takes a moment for 500 products, so it is done once
+    per link (`snapshot_of`), on a worker thread, and never where only the
+    names of the pictures are wanted: the sweep reads every live share on
+    every revoke, and doing all of it there stopped the website for 18
+    seconds with sixty long catalogues.
   - **Revoked means revoked**: the page, the data, the pictures and the
     document stop together, and the row stays so the history reads straight.
     An expired link says so (410) because that is something a client can ask

@@ -42,6 +42,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 
 from . import catalogue as cat
@@ -616,7 +617,6 @@ def spawn(job_token: str, rows: list[dict], **kw) -> None:
     """Run a share build on a worker thread, through the catalogue's own job
     registry — one progress mechanism, so the panel polls shares and PDFs the
     same way."""
-    import threading
 
     def work() -> None:
         import asyncio
@@ -708,6 +708,9 @@ def count_view(share_id: int) -> None:
 _SNAPSHOTS: dict[str, tuple[float, dict]] = {}
 _SNAPSHOT_MAX = 8
 _SNAPSHOT_TTL_S = 300.0
+#: one at a time: a long catalogue takes a moment to read, and everybody who
+#: opens a new link at once would otherwise read it for themselves
+_reading = threading.Lock()
 
 
 def _forget(row) -> None:
@@ -726,22 +729,45 @@ def snapshot_of(row: dict) -> dict:
     raw = row.get("snapshot")
     if raw is None and share_id:
         link = str(row.get("token_hash") or "")
-        hit = _SNAPSHOTS.get(link)
-        now = time.time()
-        if hit is not None and now - hit[0] < _SNAPSHOT_TTL_S:
-            return hit[1]
-        from . import adminauth as aa
 
-        got = aa._connect().execute(
-            "SELECT snapshot FROM catalogue_shares WHERE id=? AND token_hash=?",
-            (share_id, link)).fetchone()
-        raw = got["snapshot"] if got else ""
-        data = _parse_snapshot(raw)
-        if len(_SNAPSHOTS) >= _SNAPSHOT_MAX:
-            _SNAPSHOTS.pop(next(iter(_SNAPSHOTS)), None)
-        _SNAPSHOTS[link] = (now, data)
+        def remembered() -> dict | None:
+            hit = _SNAPSHOTS.get(link)
+            return hit[1] if hit and time.time() - hit[0] < _SNAPSHOT_TTL_S else None
+
+        if (data := remembered()) is not None:
+            return data
+        with _reading:
+            if (data := remembered()) is None:
+                data = _parse_snapshot(_stored_snapshot(share_id, link))
+                _keep(_SNAPSHOTS, _SNAPSHOT_MAX, link, data)
         return data
     return _parse_snapshot(raw)
+
+
+def _stored_snapshot(share_id: int, link: str) -> str:
+    """By its number and its link: between the two questions a restore can
+    have given the number to another client."""
+    from . import adminauth as aa
+
+    got = aa._connect().execute(
+        "SELECT snapshot FROM catalogue_shares WHERE id=? AND token_hash=?",
+        (share_id, link)).fetchone()
+    return got["snapshot"] if got else ""
+
+
+def _keep(memory: dict, most: int, link: str, value) -> None:
+    for oldest in list(memory)[:max(0, len(memory) - most + 1)]:
+        memory.pop(oldest, None)
+    memory[link] = (time.time(), value)
+
+
+def _pictures_in(raw) -> set[str]:
+    """The pictures a stored snapshot names, whatever else is in it."""
+    try:
+        products = json.loads(raw or "{}")["products"]
+        return {h for p in products for h in p.get("img") or [] if isinstance(h, str)}
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return set()
 
 
 def _snapshot_ok(data) -> bool:
@@ -812,7 +838,8 @@ def _loads(raw) -> tuple[dict | None, bool]:
         public = _public(data)
         # as it was frozen, and as it is about to be read: taking a name out
         # can bring a word and a figure together
-        for shown in (public, _unnamed(public)):
+        plain = _unnamed(public)
+        for shown in (public, plain) if plain != public else (public,):
             assert_snapshot_price_free(shown.get("products") or [], shown.get("title") or "")
     except (ShareError, TypeError, ValueError, RecursionError):
         return None, False
@@ -903,15 +930,12 @@ def hashes_for(row: dict) -> frozenset:
     """
     link = str(row.get("token_hash") or "")
     hit = _HASHES.get(link)
-    now = time.time()
-    if hit is not None and now - hit[0] < _HASHES_TTL_S:
+    if hit is not None and time.time() - hit[0] < _HASHES_TTL_S:
         return hit[1]
-    found = {str(h) for item in snapshot_of(row).get("products") or []
-             for h in item.get("img") or []}
-    if len(_HASHES) >= _HASHES_MAX:
-        _HASHES.pop(next(iter(_HASHES)), None)
-    _HASHES[link] = (now, frozenset(found))
-    return _HASHES[link][1]
+    found = frozenset(str(h) for item in snapshot_of(row).get("products") or []
+                      for h in item.get("img") or [])
+    _keep(_HASHES, _HASHES_MAX, link, found)
+    return found
 
 
 def product_payload(row: dict, index: int) -> dict | None:
@@ -1026,16 +1050,15 @@ def cleanup(now: float | None = None, grace: float | None = None) -> dict:
         if expired:
             conn.commit()
         live = conn.execute(
-            "SELECT id, token_hash, snapshot, pdf_file FROM catalogue_shares "
-            "WHERE snapshot<>''").fetchall()
+            "SELECT id, token_hash, pdf_file FROM catalogue_shares WHERE snapshot<>''").fetchall()
     keep: set[str] = set()
     owned: set[str] = set()
     for row in live:
         if (document := pdf_path(row)) is not None:
             owned.add(document.name)
-        for item in snapshot_of(dict(row)).get("products") or []:
-            for digest in item.get("img") or []:
-                keep.add(str(digest))
+        #: one at a time and without the lock: sixty long catalogues are many
+        #: megabytes, and a visit is counted under that lock
+        keep |= _pictures_in(_stored_snapshot(row["id"], row["token_hash"]))
     with aa._lock:
         #: `last_used_at`, because the question here is "might a build still
         #: be writing a share around this picture", not "how old is the

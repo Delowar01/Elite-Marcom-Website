@@ -225,7 +225,7 @@ def validate_doc(doc: dict, global_scope: bool = False, pages_known: bool = True
                 raise DesignError("That text is too long to save.")
             # the same whitelist the keyed regions use: bold, italic, links,
             # lists, line breaks — everything else becomes plain text
-            text = content.sanitize_rich(text)[:MAX_TEXT]
+            text = content.fit_rich(text, MAX_TEXT)
             if text.strip():
                 out["text"] = text
         hidden = spec.get("hidden") or {}

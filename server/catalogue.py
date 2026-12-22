@@ -1985,7 +1985,7 @@ def _between(data: bytes, opening, closing):
 #: What the page descriptions of one document may unpack to. Five hundred
 #: products come to 2 or 3 MB; this is only here so that a file made
 #: to unpack to gigabytes is refused instead of read.
-MAX_TEXT_BYTES = 128 * 1024 * 1024
+MAX_TEXT_BYTES = 16 * 1024 * 1024
 
 
 def _inflate(data: bytes, room: int) -> bytes:
@@ -2000,6 +2000,11 @@ def _inflate(data: bytes, room: int) -> bytes:
     return out
 
 
+def _is_flate(data: bytes) -> bool:
+    """Whether this opens the way every zlib stream does."""
+    return len(data) > 1 and data[0] & 15 == 8 and (data[0] << 8 | data[1]) % 31 == 0
+
+
 def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
     """Flate, or ASCII85 over Flate — whichever this document carries.
 
@@ -2009,6 +2014,9 @@ def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
     check that silently read an empty string would pass on every document
     ever made, so every encoding is tried and the base-85 attempt falls
     through to zlib rather than giving up on it.
+
+    A stream that is compressed and does not come out whole is refused: a
+    reader shows the part before the fault, so it cannot be passed unread.
     """
     import base64
 
@@ -2025,6 +2033,8 @@ def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
             raise
         except Exception:
             continue
+    if _is_flate(body) or _is_flate(chunk):
+        raise CatalogueError("part of the document cannot be read")
     return body
 
 
@@ -2037,7 +2047,22 @@ _NOT_TEXT = re.compile(rb"/Subtype\s*/Image|/DCTDecode|/JPXDecode|/CCITTFax"
 #: string a reader sees.
 _TEXT_BLOCK = re.compile(rb"\bBT\b"), re.compile(rb"\bET\b")
 _STREAM = re.compile(rb"stream\r?\n"), re.compile(rb"endstream")
-_PDF_STRING = re.compile(rb"\((?:\\.|[^\\()])*\)", re.S)
+_PDF_MARK = re.compile(rb"\\.|[()]", re.S)
+
+
+def _strings(block: bytes):
+    """What stands between brackets that hold no other bracket; one behind a
+    backslash is a letter. Bracket by bracket and not in one pattern: a
+    string that is never closed made that remember every letter of it, and
+    nothing else on the website runs while a pattern does."""
+    opened = None
+    for mark in _PDF_MARK.finditer(block):
+        if mark[0] == b")":
+            if opened is not None:
+                yield block[opened:mark.start()]
+            opened = None
+        elif mark[0] == b"(" or (opened is None and mark[0] == b"\\("):
+            opened = mark.end()
 
 
 def extract_text(pdf: bytes) -> str:
@@ -2067,7 +2092,9 @@ def extract_text(pdf: bytes) -> str:
     very failure this function was rewritten to stop.
     """
     out: list[str] = []
-    room = MAX_TEXT_BYTES
+    #: a small file has little to say; many of them together would otherwise
+    #: each come with the whole allowance
+    room = min(MAX_TEXT_BYTES, 1_000_000 + 20 * len(pdf))
     for start, data in _between(pdf, *_STREAM):
         head = pdf[max(0, start - 2500):start]
         if not head.rstrip().endswith(b">>"):
@@ -2080,8 +2107,7 @@ def extract_text(pdf: bytes) -> str:
         chunk = _decode_stream(data, room)
         room -= len(chunk)
         for _, block in _between(chunk, *_TEXT_BLOCK):
-            for piece in _PDF_STRING.findall(block):
-                body = piece[1:-1]
-                body = re.sub(rb"\\([()\\])", rb"\1", body)
+            for piece in _strings(block):
+                body = re.sub(rb"\\([()\\])", rb"\1", piece)
                 out.append(body.decode("latin-1", errors="replace"))
     return " ".join(out)

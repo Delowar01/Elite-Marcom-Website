@@ -652,7 +652,8 @@ def test_the_larger_allowance_is_for_people_who_are_signed_in(stores, path):
 
 @pytest.mark.parametrize("path", ["/api/admin/backup/restore", "/api/admin/jasani/items",
                                   "/api/insights/collect"])
-def test_a_body_that_does_not_say_how_long_it_is_is_not_read(stores, path):
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE", "PATCH"])
+def test_a_body_that_does_not_say_how_long_it_is_is_not_read(stores, path, method):
     """The cap is decided on the declared length, so there has to be one."""
     sent = []
 
@@ -661,8 +662,11 @@ def test_a_body_that_does_not_say_how_long_it_is_is_not_read(stores, path):
             sent.append(1)
             yield b"0" * (1024 * 1024)
 
-    r = TestClient(app).post(path, content=body(), headers={"content-type": "application/json"})
+    c, head = signed_in()
+    r = c.request(method, path, content=body(), headers={**head, "content-type": "application/json"})
     assert r.status_code == 411
+    r = c.request(method, path, content=b"0" * (9 * 1024 * 1024), headers=head)
+    assert r.status_code != 200 and (r.status_code == 413 or path.endswith("/restore"))
 
 
 def test_restoring_needs_the_permission_the_confirmation_and_the_csrf_token(stores):

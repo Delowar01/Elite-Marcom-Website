@@ -224,3 +224,25 @@ def test_the_allowance_for_an_old_copy_has_an_end(stores, length, kept):
     values = {**co.items("services-spaces")[0]["values"], "name": "N" * length}
     co._write("services-spaces", [{"id": "i1", "hidden": False, "values": values}], "test")
     assert backup.create()[1]["refused"] == 1 - kept
+
+
+@pytest.mark.parametrize("tail", ["<strong>important</strong>", "Fish &amp; chips", "<ul><li>one</li></ul>",
+                                  "<u>a<strong>b</strong></u>"])
+def test_a_text_cut_at_its_limit_is_not_cut_inside_a_tag(tail):
+    """Half a tag in a page takes what follows it along, and a restore would
+    have written something else than was saved."""
+    for short in range(1, len(tail) + 3):
+        text = "a" * (design.MAX_TEXT - short) + tail
+        kept = content.fit_rich(text, design.MAX_TEXT)
+        assert len(kept) <= design.MAX_TEXT and kept.startswith("a" * (design.MAX_TEXT - short))
+        assert content.fit_rich(kept, design.MAX_TEXT) == kept
+        assert "<" not in kept[kept.rfind(">") + 1:] and "&" not in kept[kept.rfind(";") + 1:]
+
+
+@pytest.mark.parametrize("unit, end", [("<p> ", ""), ("<p>&nbsp;", ""), ("<li>", "</em>"), ("<script>", "")])
+def test_a_text_made_to_waste_time_does_not(unit, end):
+    text = unit * (jobs.STORED_MAX // len(unit) // 2) + end * (jobs.STORED_MAX // 10)
+    began = time.monotonic()
+    jobs.sanitize_body(text)
+    content.sanitize_rich(text)
+    assert time.monotonic() - began < 3

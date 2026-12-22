@@ -234,12 +234,143 @@ def test_a_restored_document_that_states_a_price_is_not_published(stores):
     b"%PDF-1.4 " + b"1 0 obj << >> stream\n" * 200_000,
     b"%PDF-1.4 1 0 obj << >>stream\n" + zlib.compress(b"BT " * 5_000_000) + b"\nendstream",
     b"%PDF-1.4 " + (b"1 0 obj << >>stream\n" + zlib.compress(b"\0" * 60_000_000) + b"\nendstream\n") * 40,
-], ids=["never closed", "a block never closed", "unpacks to gigabytes"])
+    b"%PDF-1.4 " + (b"1 0 obj << >>stream\n" + zlib.compress(b"\0" * 60_000_000)[:-9] + b"\nendstream\n") * 60,
+    b"%PDF-1.4 1 0 obj << >>stream\n" + zlib.compress(b"BT (" + b"\\(" * 3_000_000 + b" ET") + b"\nendstream",
+], ids=["never closed", "a block never closed", "unpacks to gigabytes", "gigabytes that are cut short",
+        "a string of brackets never closed"])
 def test_a_document_made_to_waste_time_does_not(stores, body):
     began = time.monotonic()
     backup.restore(archive([("catalogue-shares/share-7.pdf", body)],
                            catalogueShares=[share_row()]), "test")
     assert time.monotonic() - began < 6
+
+
+def test_a_string_that_is_never_closed_does_not_fill_the_memory():
+    import tracemalloc
+
+    body = b"BT (" + b"x" * 8_000_000 + b" ET"
+    whole = b"%PDF-1.4 1 0 obj << >>stream\n" + body + b"\nendstream"
+    tracemalloc.start()
+    try:
+        cat.extract_text(whole)
+        assert tracemalloc.get_traced_memory()[1] < 8 * len(body)
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("body", [
+    b"<html><script>alert(1)</script></html>", b"", b"MZ\x90\0" + MINE,
+])
+def test_a_document_that_is_not_one_is_not_handed_to_a_client(stores, body):
+    info = backup.restore(archive([("catalogue-shares/share-7.pdf", body)],
+                                  catalogueShares=[share_row()]), "test")
+    assert info["refused"] >= 1 and documents() == {}
+    assert pdf(TOKEN).status_code == 404
+
+
+@pytest.mark.parametrize("shown", [b"SAR 45", b"Bottle"])
+def test_a_document_whose_text_is_cut_short_is_not_taken_as_read(stores, shown):
+    """Every reader still shows what comes before the cut, and nobody here
+    can say what came after it."""
+    text = b"BT (" + shown + b") Tj ET\n" + bytes(range(256)) * 40
+    broken = b"%PDF-1.4 1 0 obj << /Filter /FlateDecode >>stream\n" + zlib.compress(text)[:-40] + b"\nendstream"
+    with pytest.raises(cat.CatalogueError):
+        cat.assert_price_free(broken)
+    backup.restore(archive([("catalogue-shares/share-7.pdf", broken)],
+                           catalogueShares=[share_row()]), "test")
+    assert documents() == {}
+
+
+# ---------------- while somebody else is being served ----------------
+
+def test_a_restore_in_the_middle_of_a_page_does_not_swap_the_catalogue(stores):
+    """The link was looked up, then a restore gave its number to somebody
+    else, and only then is the catalogue behind that number read."""
+    put_shares([share_row(snapshot=snapshot([{**PUBLIC, "name": "Mine"}]))])
+    row, _ = cs.resolve(TOKEN)
+    put_shares([second(id=7, snapshot=snapshot([{**PUBLIC, "name": "Theirs"}]))])
+    assert cs.index_payload(row)["items"] == []
+    assert cs.hashes_for(row) == frozenset()
+
+
+def test_the_website_does_not_wait_for_a_long_catalogue(stores, monkeypatch):
+    """Sweeping the store reads every live catalogue, and opening one for the
+    first time reads all of it. Neither happens where everybody is served."""
+    import asyncio
+
+    where = []
+
+    def off_the_loop(name):
+        real = getattr(cs, name)
+
+        def wrapped(*a, **k):
+            try:
+                asyncio.get_running_loop()
+                where.append(name)
+            except RuntimeError:
+                pass
+            return real(*a, **k)
+        monkeypatch.setattr(cs, name, wrapped)
+
+    for name in ("cleanup", "snapshot_of"):
+        off_the_loop(name)
+    put_shares([share_row(snapshot=snapshot([PUBLIC])), second()])
+    c, head = signed_in()
+    for leaf in ("index.json", "p/0.json", "i/" + "a" * 64 + ".webp"):
+        cs.forget_all()
+        c.get(f"/catalogue/{TOKEN}/{leaf}")
+    monkeypatch.setattr(cs, "_last_cleanup", 0.0)
+    assert c.get("/api/admin/jasani/catalogue/shares").status_code == 200
+    assert c.post("/api/admin/jasani/catalogue/shares/revoke", json={"id": 8},
+                  headers=head).json()["swept"] != {}
+    assert where == []
+
+
+def test_visitors_who_arrive_together_do_not_each_read_the_whole_catalogue(stores, monkeypatch):
+    import threading
+
+    put_shares([share_row(snapshot=snapshot([PUBLIC] * 50))])
+    row, _ = cs.resolve(TOKEN)
+    read, real = [], cs._parse_snapshot
+
+    def slow(raw):
+        read.append(1)
+        time.sleep(0.1)
+        return real(raw)
+
+    monkeypatch.setattr(cs, "_parse_snapshot", slow)
+    together = [threading.Thread(target=cs.hashes_for, args=(row,)) for _ in range(8)]
+    for t in together:
+        t.start()
+    for t in together:
+        t.join()
+    assert len(read) == 1
+
+
+def test_the_last_catalogues_opened_are_remembered_and_no_more():
+    memory = {}
+    for n in range(12):
+        cs._keep(memory, 8, str(n), n)
+        assert [v for _, v in memory.values()] == list(range(max(0, n - 7), n + 1))
+
+
+def test_a_sweep_only_reads_which_pictures_are_named(stores, monkeypatch):
+    """Sixty catalogues of five hundred products are read on every revoke, so
+    the sweep does none of the work a page needs. A catalogue that may not be
+    shown keeps its pictures: nothing here says it will not be again."""
+    named, loose = "a" * 64, "b" * 64
+    cs.assets_dir().mkdir(parents=True, exist_ok=True)
+    for name in (named, loose):
+        (cs.assets_dir() / f"{name}.webp").write_bytes(b"x")
+    put_shares([share_row(snapshot=snapshot([PUBLIC])), second(snapshot="not one at all")])
+
+    def not_here(*a, **k):
+        raise AssertionError("a sweep does not read the words")
+
+    for name in ("assert_snapshot_price_free", "_unnamed", "_public"):
+        monkeypatch.setattr(cs, name, not_here)
+    cs.cleanup(grace=0)
+    assert [p.stem for p in cs.assets_dir().glob("*.webp")] == [named]
 
 
 # ---------------- only what a visitor may read ----------------
@@ -299,7 +430,7 @@ def test_a_snapshot_already_in_the_database_is_read_the_same_way(stores):
 def test_a_snapshot_that_states_a_price_is_not_published(stores, raw):
     info = backup.restore(archive(catalogueShares=[share_row(snapshot=raw)]), "test")
     assert info["refused"] == 1 and cs.listing() == []
-    put_shares([share_row()])
+    put_shares([share_row(created_at=1_700_000_000)])        # a clock can say 45 as well
     put_in_database(7, snapshot=raw)
     assert "45" not in answers()
 

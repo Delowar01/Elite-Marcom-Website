@@ -34,6 +34,7 @@ import json
 import re
 import secrets
 import time
+from collections import Counter
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
@@ -130,11 +131,13 @@ class _BodySanitizer(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self._open: list[str] = []
+        self._times: Counter = Counter()      # how often each is open
+        self._skip = False                    # inside a script or a style
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
         if tag in ("script", "style"):
-            self._open.append("!skip")
+            self._skip = True
             return
         if tag not in _ALLOWED:
             return
@@ -150,39 +153,35 @@ class _BodySanitizer(HTMLParser):
             if not _HREF_RE.match(href):
                 return
             self.out.append(f'<a href="{html_mod.escape(href, quote=True)}" rel="noopener">')
-            self._open.append("a")
-            return
-        self.out.append(f"<{tag}>")
+        else:
+            self.out.append(f"<{tag}>")
         self._open.append(tag)
+        self._times[tag] += 1
 
     def handle_endtag(self, tag):
         tag = tag.lower()
         if tag in ("script", "style"):
-            if "!skip" in self._open:
-                while self._open and self._open.pop() != "!skip":
-                    pass
+            self._skip = False
             return
         if tag == "b":
             tag = "strong"
         elif tag == "i":
             tag = "em"
-        if tag in _ALLOWED and tag in self._open:
+        if self._times[tag]:
             while self._open:
                 open_tag = self._open.pop()
+                self._times[open_tag] -= 1
                 self.out.append(f"</{open_tag}>")
                 if open_tag == tag:
                     break
 
     def handle_data(self, data):
-        if "!skip" in self._open:
-            return
-        self.out.append(html_mod.escape(data))
+        if not self._skip:
+            self.out.append(html_mod.escape(data))
 
     def result(self) -> str:
         while self._open:
-            tag = self._open.pop()
-            if tag != "!skip":
-                self.out.append(f"</{tag}>")
+            self.out.append(f"</{self._open.pop()}>")
         text = "".join(self.out)
         # empty paragraphs are what a contenteditable leaves behind
         text = re.sub(r"<p>(\s|<br>|&nbsp;)*</p>", "", text)

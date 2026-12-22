@@ -12,6 +12,7 @@ import html as html_mod
 import json
 import re
 import time
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -337,6 +338,7 @@ class _RichSanitizer(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self._open: list[str] = []
+        self._times: Counter = Counter()      # how often each is open
 
     def handle_starttag(self, tag, attrs):
         if tag not in _RICH_TAGS:
@@ -349,15 +351,16 @@ class _RichSanitizer(HTMLParser):
             if not _RICH_HREF.match(href):
                 return
             self.out.append(f'<a href="{html_mod.escape(href, quote=True)}">')
-            self._open.append("a")
-            return
-        self.out.append(f"<{tag}>")
+        else:
+            self.out.append(f"<{tag}>")
         self._open.append(tag)
+        self._times[tag] += 1
 
     def handle_endtag(self, tag):
-        if tag in _RICH_TAGS and tag in self._open:
+        if self._times[tag]:
             while self._open:
                 open_tag = self._open.pop()
+                self._times[open_tag] -= 1
                 self.out.append(f"</{open_tag}>")
                 if open_tag == tag:
                     break
@@ -376,6 +379,16 @@ def sanitize_rich(text: str) -> str:
     s.feed(text)
     s.close()
     return s.result()
+
+
+def fit_rich(text: str, most: int) -> str:
+    """`sanitize_rich`, and no longer than this. It is cut before a tag or a
+    character code and never inside one, and doing it again changes nothing."""
+    for _ in range(2):                        # a cut can leave room for a tag to be closed
+        text = sanitize_rich(text)
+        if len(text) > most:
+            text = re.sub(r"(<[^>]*|&[^;]*)\Z", "", text[:most])
+    return text
 
 
 def clean_stored(key: str, value: str) -> str:

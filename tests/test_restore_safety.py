@@ -8,6 +8,7 @@ process at every step and starting again on what it left.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -450,6 +451,36 @@ def test_a_restore_waits_for_an_import_that_is_already_running(stores, monkeypat
     assert len([i for i in content.rentals_load()[0] if i["id"].startswith("rent-c")]) >= 60
 
 
+def test_a_share_is_not_made_in_the_middle_of_a_restore(stores, monkeypatch):
+    """Its pictures and its row are what a restore is replacing."""
+    from server import catalogue as cat
+
+    built = []
+
+    async def build(job, rows, **kw):
+        with pytest.raises(maintenance.Busy):
+            with maintenance.alone(0):
+                pass
+        built.append(1)
+        return {"id": 1}
+
+    monkeypatch.setattr(cs, "_build", build)
+
+    def share() -> dict:
+        token = cat.start("x@y.z", "ksa", 0)
+        cs.spawn(token, [])
+        for _ in range(500):
+            if cat._jobs[token]["state"] in ("done", "failed"):
+                break
+            time.sleep(0.01)
+        return cat._jobs[token]
+
+    with maintenance.alone():
+        job = share()
+    assert job["state"] == "failed" and "being restored" in job["error"] and built == []
+    assert share()["state"] == "done" and built == [1]
+
+
 def child(code: str, runtime, **popen):
     env = {**os.environ, "EM_RUNTIME_DIR": str(runtime), "PYTHONPATH": str(config.BASE_DIR)}
     return subprocess.Popen([sys.executable, "-c", textwrap.dedent(code)], env=env,
@@ -551,8 +582,7 @@ def test_a_restore_killed_part_way_is_finished_or_undone(stores, step):
         del aa._local.conn
     cs.forget_all()
     # what a starting server does before it answers anybody
-    assert app.router.on_startup[0].__name__ == "finish_interrupted_restore"
-    backup.recover_interrupted()
+    asyncio.run(app.router.on_startup[0]())
     assert not list(config.RUNTIME_DIR.glob(".restoring-*"))
     now = everything(stores)
     if step == "after the database":

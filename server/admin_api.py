@@ -6,6 +6,7 @@ a valid session cookie AND the matching X-CSRF header.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import re
@@ -1312,7 +1313,8 @@ async def admin_jasani_catalogue_shares(request: Request):
     require_perm(request, "jasani.view")
     from . import catalogue_share as cs
 
-    cs.cleanup_due()                  # at most hourly, and never fails the page
+    # at most hourly, and never fails the page; it reads every live catalogue
+    await asyncio.to_thread(cs.cleanup_due)
     return {"shares": cs.listing(), "store": cs.store_status(),
             "expiryChoices": list(cs.EXPIRY_CHOICES)}
 
@@ -1334,7 +1336,7 @@ async def admin_jasani_catalogue_share_revoke(request: Request, body: ShareRevok
     gone = cs.revoke(int(body.id), session["email"])
     if gone is None:
         raise HTTPException(status_code=404, detail="That share no longer exists.")
-    swept = cs.cleanup_due(force=True) or {}
+    swept = await asyncio.to_thread(cs.cleanup_due, True) or {}
     aa.audit(session, "jasani.share_revoked", "jasani",
              {"share": gone["id"], "products": gone["products"], **swept},
              _ip_hash(request))
@@ -2566,7 +2568,6 @@ async def admin_rental_import_run(request: Request, body: ImportRunBody,
                                   x_csrf: str | None = Header(default=None)):
     session = require_perm(request, "rentals.manage")
     require_csrf(request, session, x_csrf)
-    import asyncio
 
     from . import rental_import as ri
 

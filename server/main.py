@@ -81,7 +81,7 @@ CSP_FRAMEABLE = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    if request.method == "POST":
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
         length = request.headers.get("content-length")
         # everything below is decided on the declared length. A browser always
         # sends one, and the proxy in front adds one when it buffers
@@ -361,14 +361,15 @@ async def catalogue_share_page(token: str):
 async def catalogue_share_index(token: str):
     from . import catalogue_share as cs
 
-    return _share_json(cs.index_payload(_share_or_404(token)))
+    # the first visit reads the whole catalogue, and nobody else waits for it
+    return _share_json(await asyncio.to_thread(cs.index_payload, _share_or_404(token)))
 
 
 @app.get("/catalogue/{token}/p/{index}.json", include_in_schema=False)
 async def catalogue_share_product(token: str, index: int):
     from . import catalogue_share as cs
 
-    product = cs.product_payload(_share_or_404(token), index)
+    product = await asyncio.to_thread(cs.product_payload, _share_or_404(token), index)
     if product is None:
         raise HTTPException(status_code=404, detail="Not found")
     return _share_json({"product": product})
@@ -399,7 +400,7 @@ async def catalogue_share_image(token: str, name: str,
 
     row = _share_or_404(token)
     stem = name[:-5] if name.endswith(".webp") else name
-    if stem not in cs.hashes_for(row):
+    if stem not in await asyncio.to_thread(cs.hashes_for, row):
         raise HTTPException(status_code=404, detail="Not found")
     path = cs.asset_path(name)
     if path is None:
