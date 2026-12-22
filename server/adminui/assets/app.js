@@ -140,6 +140,9 @@
       });
     }).catch(function () { toast("The file could not be downloaded — try again.", true); });
   }
+  /* the log keeps the integration's own identifiers, because the entries are
+     hash-chained and never rewritten; what is read on screen is our word */
+  function auditName(id) { return String(id || "").replace(/^jasani\b/, "gifts"); }
   function apiErr(r) {
     toast((r.data && r.data.detail) || "That did not work — try again.", true);
   }
@@ -1809,7 +1812,7 @@
             var rh = Math.floor((b.resetInSeconds || 0) / 3600);
             var rm = Math.floor(((b.resetInSeconds || 0) % 3600) / 60);
             var pct = b.limit ? Math.min(100, Math.round((b.used / b.limit) * 100)) : 0;
-            return '<div class="admin-panel"><div class="panel-head"><h2>Jasani — ' + esc(m[1]) +
+            return '<div class="admin-panel"><div class="panel-head"><h2>Corporate Gifts — ' + esc(m[1]) +
               '</h2><span class="admin-inline-note">' + esc(b.used || 0) + " of " + esc(b.limit || 0) +
               " calls used · " + esc(b.remaining || 0) + " left · resets in " + rh + "h " + rm +
               "m · " + esc(m[2]) + "</span></div>" +
@@ -1818,12 +1821,11 @@
               (b.reserved ? '<i class="gauge__reserve" style="width:' +
                 Math.round((b.reserved / Math.max(1, b.limit)) * 100) + '%"></i>' : "") + "</div>" +
               ((sup.tokensConfigured || {})[m[0]] ? "" :
-                '<p class="ins-alert ins-alert--warn">No API token for this market — set ' +
-                esc(m[0] === "uae" ? "JASANI_API_TOKEN_UAE" : "JASANI_API_TOKEN") +
-                " on the server.</p>") + "</div>";
+                '<p class="ins-alert ins-alert--warn">No supplier API token is set for this ' +
+                "market on the server.</p>") + "</div>";
           }).join("") +
-          '<div class="jz-grid">' + marketPanel("ksa", "Saudi Arabia — giftsksa.com") +
-          marketPanel("uae", "United Arab Emirates — jasani.ae") + "</div>" +
+          '<div class="jz-grid">' + marketPanel("ksa", "Saudi Arabia") +
+          marketPanel("uae", "United Arab Emirates") + "</div>" +
 
           '<div class="dash-grid">' +
           '<div class="admin-panel"><h2>Service status</h2><div class="svc-list">' +
@@ -1831,7 +1833,7 @@
             var b = (sup.budgets || {})[m[0]] || {};
             var ok = (sup.tokensConfigured || {})[m[0]];
             return svc(!ok ? "bad" : (b.autoRemaining === 0 ? "warn" : "ok"),
-                       "Jasani " + m[0].toUpperCase(),
+                       "Corporate Gifts " + m[0].toUpperCase(),
                        !ok ? "no token" : (b.remaining || 0) + " of " + (b.limit || 0) + " calls left");
           }).join("") +
           svc(mailState, "Transactional email",
@@ -1843,7 +1845,7 @@
           "</div></div>" +
           '<div class="admin-panel"><h2>Recent activity</h2><div class="act-list">' +
           ((d.audit || []).map(function (a) {
-            return '<div class="act-item"><time>' + esc(when(a.ts)) + "</time><b>" + esc(a.action) +
+            return '<div class="act-item"><time>' + esc(when(a.ts)) + "</time><b>" + esc(auditName(a.action)) +
               "</b><span>" + esc(a.user_email || "system") + "</span></div>";
           }).join("") || emptyState("Nothing yet", "")) + "</div></div>" +
           "</div>";
@@ -2029,14 +2031,14 @@
       });
     },
 
-    jasani: function () {
+    gifts: function () {
       api("/api/admin/jasani").then(function (r) {
         if (!r.ok) return apiErr(r);
         var d = r.data;
         var budgets = d.budgets || {};
         var tokens = d.tokensConfigured || {};
-        var MARKETS = [["ksa", "Saudi Arabia — giftsksa.com", "Riyadh (UTC+3)"],
-                       ["uae", "United Arab Emirates — jasani.ae", "Dubai (UTC+4)"]];
+        var MARKETS = [["ksa", "Saudi Arabia", "Riyadh (UTC+3)"],
+                       ["uae", "United Arab Emirates", "Dubai (UTC+4)"]];
 
         function hhmm(h) { return (h < 10 ? "0" + h : h) + ":00"; }
         function budgetBlock(key, zone) {
@@ -2070,9 +2072,8 @@
           return '<div class="admin-panel jz-market"><div class="panel-head"><h2>' + esc(label) +
             '</h2><span class="jz-flag">' + esc(key.toUpperCase()) + "</span></div>" +
             (tokens[key] ? "" :
-              '<p class="ins-alert ins-alert--warn">No API token for this market — set ' +
-              esc(key === "uae" ? "JASANI_API_TOKEN_UAE" : "JASANI_API_TOKEN") +
-              " on the server. Nothing is called and the cached snapshot keeps serving.</p>") +
+              '<p class="ins-alert ins-alert--warn">No supplier API token is set for this ' +
+              "market on the server. Nothing is called and the cached snapshot keeps serving.</p>") +
             budgetBlock(key, zone) +
             (m.cached
               ? '<div class="stat-row stat-row--tight">' +
@@ -2110,7 +2111,7 @@
         }
 
         main.innerHTML =
-          '<h1 class="admin-h1">Jasani console</h1>' +
+          '<h1 class="admin-h1">Corporate Gifts console</h1>' +
           '<p class="admin-sub">Each market has its own supplier account, its own five calls a day and ' +
           "its own local clock. The website always serves the cached snapshot — a page load never waits " +
           "on the supplier.</p>" +
@@ -2130,7 +2131,7 @@
           '<div class="admin-panel" id="jz-visibility"><p class="admin-inline-note">Loading…</p></div>' +
           '<div class="admin-panel"><h2>Search the cached catalog</h2>' +
           '<p class="admin-inline-note" style="margin-bottom:10px;">A quick look-up. The full table, ' +
-          'with filters, prices and exports, is on <a href="#items">Jasani items</a>.</p>' +
+          'with filters, prices and exports, is on <a href="#items">Corporate Gifts items</a>.</p>' +
           '<div class="req-filters">' +
           '<select id="jz-market"><option value="ksa">Saudi Arabia</option><option value="uae">UAE</option></select>' +
           '<input id="jz-q" placeholder="Name, SKU or id" maxlength="80">' +
@@ -2143,6 +2144,7 @@
           var box = document.getElementById("jz-visibility");
           if (!box) return;
           api("/api/admin/jasani/visibility?market=" + visMarket).then(function (rv) {
+            if (!box.isConnected) return;      // the screen was left meanwhile
             if (!rv.ok) { box.innerHTML = '<p class="admin-inline-note">Could not load.</p>'; return; }
             var v = rv.data, canVis = can("jasani.visibility");
             var needle = visSearch.trim().toLowerCase();
@@ -2182,7 +2184,7 @@
                   esc(visMarket.toUpperCase()) + ".</p>") +
               '<p class="admin-inline-note" style="margin-top:10px;">Only items switched off by hand ' +
               "are listed here. Items the zero-stock rule is holding back are not — they return by " +
-              'themselves, and you can see which ones on <a href="#items">Jasani items</a> under ' +
+              'themselves, and you can see which ones on <a href="#items">Corporate Gifts items</a> under ' +
               "Website → Not on the website.</p>";
 
             box.querySelectorAll("[data-vismarket]").forEach(function (b) {
@@ -2279,7 +2281,7 @@
                 ? "Full sync done for " + market.toUpperCase() + " — " +
                   jzNum(r2.data.priced || 0) + " products priced."
                 : "Refreshed " + what + " for " + market.toUpperCase() + ".");
-              views.jasani();
+              views.gifts();
             });
           });
         });
@@ -5877,7 +5879,7 @@
           "<tr><th>When</th><th>Who</th><th>Action</th><th>Module</th><th>Detail</th></tr></thead><tbody>" +
           (r.data.entries || []).map(function (a) {
             return "<tr><td>" + esc(when(a.ts)) + "</td><td>" + esc(a.user_email) +
-              "</td><td>" + esc(a.action) + "</td><td class=\"muted\">" + esc(a.module) +
+              "</td><td>" + esc(auditName(a.action)) + "</td><td class=\"muted\">" + esc(auditName(a.module)) +
               "</td><td class=\"muted\">" + detailCell(a.detail) + "</td></tr>";
           }).join("") +
           ((r.data.entries || []).length ? "" : '<tr><td colspan="5">' +
@@ -5977,13 +5979,13 @@
                     "Operations — text, link, style and the dates it shows between") +
           elsewhere("Backups, restore and scheduled publishing", "operations",
                     "Operations — download a backup, restore one, schedule a publish") +
-          elsewhere("Supplier catalogue and call budget", "jasani",
-                    "Jasani — cache state per market, refresh, daily call budget") +
+          elsewhere("Supplier catalogue and call budget", "gifts",
+                    "Corporate Gifts console — cache state per market, refresh, daily call budget") +
           "</div></div>" +
 
           '<div class="admin-panel"><h2>Server configuration</h2>' +
           '<p class="admin-inline-note">Set as environment variables on the server, never in this panel: ' +
-          "the Resend API key, the Jasani supplier token, the encryption and session secrets, Turnstile " +
+          "the Resend API key, the supplier tokens, the encryption and session secrets, Turnstile " +
           "keys, retention periods and the supplier call budget. They are deliberately not editable here — " +
           "a secret that can be read back from a browser is a secret you have to rotate.</p></div>";
 
@@ -6050,6 +6052,7 @@
     page: 1, perPage: 50, listScroll: 0, gallery: 0, data: null,
     minStock: "", picked: {}, pickedN: 0, allTerms: false
   };
+  var jzAsked = 0;
   var JZ_TERMS_SHOWN = 20;      // the rest fold behind one button
 
   /* What the screen is asking for. It is posted rather than put in the
@@ -6152,7 +6155,9 @@
       var bits = param.split("/");
       return jzDetail(bits[0], decodeURIComponent(bits.slice(1).join("/")));
     }
+    var asked = ++jzAsked;
     api("/api/admin/jasani/items", jzAsk()).then(function (r) {
+      if (asked !== jzAsked) return;      // a newer question is already out
       if (!r.ok) return apiErr(r);
       var d = jzState.data = r.data;
       var prices = d.canSeePrices, canVis = d.canChangeVisibility;
@@ -6198,9 +6203,9 @@
 
       main.innerHTML =
         '<div class="jz-head"><div>' +
-          '<h1 class="admin-h1">Jasani items</h1>' +
+          '<h1 class="admin-h1">Corporate Gifts items</h1>' +
           '<p class="admin-sub">Every product in the cached supplier snapshot, per market. ' +
-          "Reading this page never calls Jasani — it costs none of the day's five calls.</p></div>" +
+          "Reading this page never calls the supplier — it costs none of the day's five calls.</p></div>" +
           '<span class="jz-head__spacer"></span>' +
           '<div class="jz-head__tools">' +
             '<span class="jz-snap' + (snap.stockFresh ? "" : " jz-snap--due") + '"><i></i>' +
@@ -6314,7 +6319,7 @@
               "The price comes from the supplier's own Price API, which is a call " +
               "of its own — a products sync does not fetch them. The scheduled price call " +
               "fills them, or press <b>Prices</b> on the " +
-              '<a href="#jasani">Jasani console</a> to do it now. Booked stock arrives with ' +
+              '<a href="#gifts">Corporate Gifts console</a> to do it now. Booked stock arrives with ' +
               "the next stock call.</div>"
             : "") +
           /* selection lives above the table so it is reachable without
@@ -6373,7 +6378,7 @@
                   /* "try removing a filter" is unhelpful advice when there is
                      no snapshot to filter — say what is actually missing */
                   : emptyState("Nothing cached for this market yet",
-                               "Run a sync from the Jasani console and the catalogue "
+                               "Run a sync from the Corporate Gifts console and the catalogue "
                                + "appears here.")) + "</td></tr>") +
           "</tbody></table></div>" +
           '<div class="jz-foot"><span>Showing ' +
@@ -7464,7 +7469,7 @@
       }
 
       main.innerHTML =
-        '<button class="jz-back" id="jz-back">← All Jasani items</button>' +
+        '<button class="jz-back" id="jz-back">← All Corporate Gifts items</button>' +
         '<div class="jz-pdp">' +
           '<div class="jz-pdp__media">' +
             (media.length ? '<div class="jz-gal">' +
@@ -7655,6 +7660,7 @@
   window.addEventListener("beforeunload", function (e) {
     if (leaveGuard && !leaveGuard(true)) { e.preventDefault(); e.returnValue = ""; }
   });
+  var OLD_VIEWS = { jasani: "gifts" };      // an address someone may have saved
   function route() {
     if (restoringHash) { restoringHash = false; return; }
     if (leaveGuard && !leaveGuard()) { restoringHash = true; location.hash = lastHash; return; }
@@ -7663,6 +7669,7 @@
     var hash = (location.hash || "#dashboard").slice(1);
     var name = hash.split("/")[0];
     var param = hash.indexOf("/") !== -1 ? hash.slice(name.length + 1) : "";
+    if (OLD_VIEWS[name]) { location.replace("#" + OLD_VIEWS[name]); return; }
     if (!views[name]) { name = "dashboard"; param = ""; }
     var link = document.querySelector('.admin-nav a[data-view="' + name + '"]');
     if (link && link.hidden) { name = "dashboard"; param = ""; }

@@ -699,7 +699,21 @@ def _parse_snapshot(raw) -> dict:
         data = json.loads(raw or "{}")
     except (TypeError, ValueError):
         data = {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    from .jasani import without_supplier_name as clean
+
+    #: a share made before product text stopped naming its supplier is cleaned
+    #: as it is read; the stored record stays exactly as it was frozen
+    for item in data.get("products") or []:
+        item["name"] = clean(item.get("name") or "") or item.get("code") or "Product"
+        if item.get("desc"):
+            item["desc"] = clean(item["desc"], prose=True)
+        if item.get("cats"):
+            item["cats"] = [c for c in map(clean, item["cats"]) if c]
+        if item.get("specs"):
+            item["specs"] = [[k, v] for k, v in ((k, clean(str(v))) for k, v in item["specs"]) if v]
+    return data
 
 
 def index_payload(row: dict) -> dict:

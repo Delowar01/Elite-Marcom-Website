@@ -864,7 +864,7 @@ def _items_export(request: Request, session, ask: ItemsExport) -> Response:
         min_stock=_min_stock(ask.minStock), sort=eff["sort"], with_prices=prices)
     items = data["rows"]
     currency = data["currency"]
-    name = exports.export_filename(format, f"{market}-{scope}", prefix="jasani-items")
+    name = exports.export_filename(format, f"{market}-{scope}", prefix="corporate-gifts-items")
     if format == "pdf":
         blob = exports.items_to_pdf(items, market=market, with_prices=prices,
                                     currency=currency,
@@ -873,7 +873,7 @@ def _items_export(request: Request, session, ask: ItemsExport) -> Response:
     else:
         rows = exports.item_rows(items, prices, currency)
         blob = (exports.to_csv_rows(rows) if format == "csv"
-                else exports.to_xlsx_rows(rows, sheet=f"Jasani {market.upper()}"))
+                else exports.to_xlsx_rows(rows, sheet=f"Corporate Gifts {market.upper()}"))
         media = ("text/csv; charset=utf-8" if format == "csv"
                  else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     aa.audit(session, "jasani.items_exported", "jasani",
@@ -2745,7 +2745,7 @@ async def admin_operations(request: Request):
     check(len(failed) < 20, "Failed sign-ins (7 days)",
           f"{len(failed)} failed attempt{'' if len(failed) == 1 else 's'} in the last 7 days.")
     check(bool(config.JASANI_API_TOKEN), "Supplier token",
-          "Jasani token is configured (never shown here)." if config.JASANI_API_TOKEN
+          "Supplier token is configured (never shown here)." if config.JASANI_API_TOKEN
           else "No supplier token set — the gifts catalog serves cached data only.", "info")
     last_backup = int(aa.setting_get("backup.lastAt", 0) or 0)
     check(last_backup and last_backup > time.time() - 30 * 86400, "Recent backup",

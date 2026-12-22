@@ -232,7 +232,7 @@ async def _fetch(url: str, expected_host: str, market: str, primary: bool = True
             "daily supplier budget exhausted"
             if manual else
             "automatic supplier calls are used up for today — the reserved call "
-            "is available from the Jasani console")
+            "is available from the Corporate Gifts console")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname != expected_host or parsed.port not in (None, 443):
         if primary:
@@ -862,12 +862,69 @@ def _cache_file(market: str) -> Any:
     return _CACHE_DIR / f"giveaways-{market}.json"
 
 
+# ---------------- the supplier's name ----------------
+# Ours to know and nobody's to read. The integration keeps every identifier it
+# has; a product's own text does not get to say who supplied it.
+
+_SUPPLIER_NAME = re.compile(
+    r"(?:\b(?:by|from)\s+)?(?:\b[\w.+-]+@|\bwww\.)?\b(?:jasani|giftsksa)\w*"
+    r"(?:\.(?:ae|com)\b(?:/\S*)?)?(?:['\u2019]s\b)?(?:\s+l\.?l\.?c\b\.?)?", re.I)
+_JOINERS = r"-\u2013\u2014/|,:;&\u00b7"
+#: a picture's address and an identifier are not text we show
+_NOT_TEXT = frozenset({"id", "code", "barcode", "market", "image", "images", "videos",
+                       "templateId", "parentId", "hsCode", "stock"})
+
+
+def without_supplier_name(text: str, prose: bool = False) -> str:
+    """`text` with the supplier's name taken out, or exactly as it was.
+
+    A short value loses the word and whatever joined it to the rest. In prose
+    the whole sentence goes, because "Designed by in Dubai" reads as a fault
+    and a sentence less reads as an edit.
+    """
+    if not _SUPPLIER_NAME.search(text):
+        return text
+    if prose:
+        lines = (" ".join(s for s in re.split(r"(?<=[.!?])\s+", line)
+                          if not _SUPPLIER_NAME.search(s))
+                 for line in text.split("\n"))
+        return "\n".join(line for line in lines if line.strip())
+    text = re.sub(r"\(\s*\)|\[\s*\]", " ", _SUPPLIER_NAME.sub(" ", text))
+    text = re.sub(rf"\s*([{_JOINERS}])(?:\s*[{_JOINERS}])+\s*", r" \1 ", text)
+    return re.sub(r"\s+", " ", text).strip(f" {_JOINERS}")
+
+
+def _unname(p: dict) -> dict:
+    """One cached product, in place, with every readable field cleaned."""
+    for key, value in p.items():
+        if key in _NOT_TEXT:
+            continue
+        if isinstance(value, str):
+            p[key] = without_supplier_name(value, prose=key == "description")
+        elif isinstance(value, list):
+            for entry in value:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    entry["name"] = without_supplier_name(entry["name"])
+            if any(isinstance(v, str) and _SUPPLIER_NAME.search(v) for v in value):
+                cleaned = (without_supplier_name(v) if isinstance(v, str) else v for v in value)
+                p[key] = [v for v in cleaned if v]
+    if not p.get("name"):
+        p["name"] = p.get("code") or ""
+    return p
+
+
 def _read_cache(market: str) -> dict | None:
+    """The stored snapshot. Everything that shows a product reads it through
+    here, so this is where a product stops naming its supplier."""
     f = _cache_file(market)
     try:
-        return json.loads(f.read_text(encoding="utf-8"))
+        cached = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if isinstance(cached, dict):
+        for p in cached.get("products") or []:
+            _unname(p)
+    return cached
 
 
 def _lift_internal(market: str, products: list[dict]) -> dict:

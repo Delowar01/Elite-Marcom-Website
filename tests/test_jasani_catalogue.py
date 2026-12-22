@@ -904,7 +904,7 @@ def test_the_filename_names_the_market_and_the_day(snapshot):
     finish(token)
     got = client.get("/api/admin/jasani/catalogue/download", params={"token": token})
     name = got.headers["content-disposition"]
-    assert "Elite-Marcom-Jasani-Catalogue-KSA-" in name
+    assert "Elite-Marcom-Corporate-Gifts-Catalogue-KSA-" in name
     assert time.strftime("%Y-%m-%d") in name and name.endswith('.pdf"')
 
 

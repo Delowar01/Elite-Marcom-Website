@@ -1,0 +1,271 @@
+"""The supplier's name is ours to know and nobody's to read.
+
+The integration keeps every identifier it has — the module, the permission
+names, the API paths, the environment variables, the log tags, the image
+hosts. What a person reads does not: not a label, a heading, a message, a
+file name, a column, a document or its properties, and not a product whose
+own text happens to mention it.
+"""
+from __future__ import annotations
+
+import io
+import json
+import pathlib
+import re
+import zipfile
+
+import pytest
+
+from server import adminauth as aa
+from server import catalogue as cat
+from server import catalogue_share as cs
+from server import config, jasani
+
+from tests.test_catalogue_share import (STOCK_AT, admin, clean_store, client,  # noqa: F401
+                                        csrf, make_share, no_network, photos)
+
+ROOT = pathlib.Path(__file__).parents[1]
+NAME = re.compile(r"jasani|giftsksa", re.I)
+#: a picture's address is where the supplier hosts it, not something we say
+PICTURE = re.compile(r"https://(?:www\.)?(?:giftsksa\.com|jasani\.ae)/[^\s\"'<>]*")
+
+
+def said(text: str) -> list[str]:
+    """Every place the name is readable in `text`, with a little around it."""
+    text = PICTURE.sub("", text)
+    return [text[max(0, m.start() - 40):m.end() + 40] for m in NAME.finditer(text)]
+
+
+@pytest.fixture
+def named(tmp_path, monkeypatch):
+    """A snapshot written before any of this, whose own text names the supplier
+    everywhere a supplier can write it."""
+    monkeypatch.setattr(jasani, "_CACHE_DIR", tmp_path)
+    products = [{
+        "id": "2000", "code": "ITGL 2000", "name": "JASANI - Eco Bottle - Navy Blue",
+        "brand": "Jasani", "color": "Navy Blue", "market": "ksa", "configurable": False,
+        "categories": ["Drinkware", "Jasani Exclusive"], "tags": ["jasani", "Eco"],
+        "options": ["Size: M", "Jasani LLC"], "material": "Stainless steel",
+        "description": ("A bottle that keeps water cold all day. Designed by Jasani in Dubai. "
+                        "See www.jasani.ae/shop/eco-bottle or write to info@jasani.ae for more.\n"
+                        "Capacity 500 ml."),
+        "colorOptions": [{"id": "2001", "name": "Jasani Eco Bottle - Red", "color": "Red",
+                          "image": "https://www.giftsksa.com/web/image/2.jpg"}],
+        "image": "https://www.giftsksa.com/web/image/1.jpg",
+        "images": ["https://www.giftsksa.com/web/image/1.jpg"], "videos": [],
+        "unitsPerCarton": 24, "stock": {"available": 40, "known": True, "incoming": 0},
+    }, {
+        "id": "2001", "code": "ITGL 2001", "name": "Eco Bottle - Red", "brand": "Giftology",
+        "color": "Red", "market": "ksa", "configurable": False, "categories": ["Drinkware"],
+        "tags": [], "options": [], "description": "A plain bottle.", "colorOptions": [],
+        "image": "https://www.giftsksa.com/web/image/2.jpg",
+        "images": ["https://www.giftsksa.com/web/image/2.jpg"], "videos": [],
+        "stock": {"available": 5, "known": True, "incoming": 0},
+    }]
+    (tmp_path / "giveaways-ksa.json").write_text(json.dumps(
+        {"fetchedAt": STOCK_AT, "stockAt": STOCK_AT, "products": products,
+         "internal": {"2000": {"price": 12.5, "currency": "SAR"}}}), encoding="utf-8")
+    monkeypatch.setattr(config, "JASANI_TOKENS", {"ksa": "", "uae": ""})
+    return products
+
+
+# ---------------- a product's own text ----------------
+
+@pytest.mark.parametrize("raw, shown", [
+    ("JASANI - Eco Bottle - Navy Blue", "Eco Bottle - Navy Blue"),
+    ("Eco Bottle by Jasani", "Eco Bottle"),
+    ("Eco Bottle (Jasani)", "Eco Bottle"),
+    ("Jasani's Eco Bottle", "Eco Bottle"),
+    ("Jasani LLC", ""), ("Jasani", ""), ("www.jasani.ae", ""),
+    ("Jasani / Giftology", "Giftology"),
+    ("NAPIER - MagCase - Navy Blue", "NAPIER - MagCase - Navy Blue"),
+    ("Pen, 24-pack (blue)", "Pen, 24-pack (blue)"), ("", ""),
+])
+def test_a_short_value_loses_the_name_and_nothing_else(raw, shown):
+    assert jasani.without_supplier_name(raw) == shown
+
+
+def test_a_description_loses_the_sentence_and_keeps_the_rest():
+    raw = ("Keeps water cold all day. Designed by Jasani in Dubai. See www.jasani.ae/shop/x "
+           "for more!\nCapacity 500 ml. Weighs 0.5 kg.")
+    assert jasani.without_supplier_name(raw, prose=True) == (
+        "Keeps water cold all day.\nCapacity 500 ml. Weighs 0.5 kg.")
+
+
+def test_a_product_always_keeps_a_name(named):
+    """A name that was only the supplier's becomes the code, never a blank."""
+    p = {"id": "1", "code": "ITGL 1", "name": "Jasani"}
+    jasani._unname(p)
+    assert p["name"] == "ITGL 1"
+
+
+def test_reading_the_snapshot_keeps_every_identifier(named):
+    p = jasani.all_products("ksa")[0]
+    assert (p["id"], p["code"]) == ("2000", "ITGL 2000")
+    assert p["image"] == named[0]["image"] and p["images"] == named[0]["images"]
+    assert p["name"] == "Eco Bottle - Navy Blue" and p["brand"] == ""
+    assert p["categories"] == ["Drinkware", "Exclusive"] and p["tags"] == ["Eco"]
+    assert p["options"] == ["Size: M"]
+    assert p["description"] == "A bottle that keeps water cold all day.\nCapacity 500 ml."
+    assert p["colorOptions"][0]["name"] == "Eco Bottle - Red"
+
+
+# ---------------- what the public can read ----------------
+
+def test_no_public_page_script_or_document_says_it():
+    for path in (ROOT / "public").rglob("*"):
+        if path.suffix in (".html", ".js", ".css", ".json", ".xml", ".txt", ".svg", ".webmanifest"):
+            assert not said(path.read_text(encoding="utf-8")), path
+
+
+def test_the_public_catalogue_does_not_say_it(named):
+    res = client.get("/api/giveaways/products?country=ksa")
+    assert res.status_code == 200 and len(res.json()["products"]) == 2
+    assert not said(res.text)
+    for path in ("/api/giveaways/stock?country=ksa",
+                 "/api/giveaways/manual?country=ksa&product_id=nope"):
+        assert not said(client.get(path).text), path
+
+
+# ---------------- what an administrator can read ----------------
+
+#: names a program uses: a path, a permission, the old address of a screen
+INTERNAL = re.compile(r"/api/admin/jasani\b|(?:can\(|data-perm=)\"jasani\.\w+\""
+                      r"|OLD_VIEWS = \{ jasani:|replace\(/\^jasani")
+
+
+def test_the_admin_panel_has_no_visible_supplier_name():
+    for name in ("app.html", "login.html", "assets/app.js"):
+        text = (ROOT / "server/adminui" / name).read_text(encoding="utf-8")
+        text = re.sub(r"/\*.*?\*/|<!--.*?-->|(?m:^\s*//.*$)", "", text, flags=re.S)
+        assert not said(INTERNAL.sub("", text)), name
+
+
+def test_the_activity_log_shows_our_words_for_the_integration():
+    script = (ROOT / "server/adminui/assets/app.js").read_text(encoding="utf-8")
+    assert script.count("esc(auditName(a.action))") == 2
+    assert "esc(auditName(a.module))" in script
+
+
+def test_admin_answers_and_messages_do_not_say_it(named):
+    head = csrf()
+    for path in ("/api/admin/jasani/items?market=ksa", "/api/admin/jasani/items/ksa/2000",
+                 "/api/admin/jasani/products?market=ksa&q=bottle",
+                 "/api/admin/operations", "/api/admin/jasani/visibility?market=ksa"):
+        res = client.get(path)
+        assert res.status_code == 200, (path, res.text)
+        assert not said(res.text), path
+    failed = client.post("/api/admin/jasani/refresh", headers=head,
+                         json={"market": "ksa", "what": "products"})
+    assert not said(failed.text)
+
+
+def test_no_message_the_server_can_raise_says_it():
+    """Read from the source, because most of them need a failure to appear."""
+    import ast
+
+    for path in (ROOT / "server").glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            texts = []
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                texts = [n.value for n in ast.walk(node.exc)
+                         if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "check":
+                texts = [n.value for n in ast.walk(node)
+                         if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            for text in texts:
+                assert not NAME.search(text), (path.name, node.lineno, text)
+
+
+# ---------------- what leaves as a file ----------------
+
+def named_file(res) -> str:
+    return re.search(r'filename="([^"]+)"', res.headers["content-disposition"]).group(1)
+
+
+def pdf_says(blob: bytes) -> list[str]:
+    """The drawn words, and the properties and links, which are plain text."""
+    return said(cat.extract_text(blob)) + said(blob.decode("latin-1"))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "xlsx", "pdf"])
+def test_an_items_export_does_not_say_it(named, fmt):
+    res = client.post("/api/admin/jasani/items-export", headers=csrf(),
+                      json={"market": "ksa", "format": fmt})
+    assert res.status_code == 200
+    assert named_file(res).startswith("elite-marcom-corporate-gifts-items-ksa-filtered-")
+    if fmt == "csv":
+        assert not said(res.text)
+    elif fmt == "xlsx":
+        with zipfile.ZipFile(io.BytesIO(res.content)) as z:
+            for part in z.namelist():
+                assert not said(part) and not said(z.read(part).decode("utf-8")), part
+    else:
+        assert not pdf_says(res.content)
+
+
+def test_a_product_sheet_does_not_say_it(named):
+    res = client.get("/api/admin/jasani/items/ksa/2000/sheet")
+    assert res.status_code == 200
+    assert not said(named_file(res)) and not pdf_says(res.content)
+
+
+def test_a_catalogue_and_its_file_name_do_not_say_it(named, photos):
+    token = cat.start("owner@elitemarcom.com", "ksa", 2)
+    assert re.fullmatch(r"Elite-Marcom-Corporate-Gifts-Catalogue-KSA-\d{4}-\d\d-\d\d\.pdf",
+                        cat.get(token, "owner@elitemarcom.com")["filename"])
+    share = make_share(allowPdf=True, contents=True)
+    res = client.get(share["url"] + "/pdf")
+    assert res.status_code == 200
+    assert not said(named_file(res)) and not pdf_says(res.content)
+
+
+# ---------------- a shared catalogue ----------------
+
+def share_says(url: str) -> list[str]:
+    index = client.get(url + "/index.json")
+    assert index.status_code == 200, index.text
+    out = said(client.get(url).text) + said(index.text)
+    for n in range(index.json()["count"]):
+        one = client.get(f"{url}/p/{n}.json")
+        assert one.status_code == 200
+        out += said(one.text)
+    return out
+
+
+def test_a_shared_catalogue_does_not_say_it(named, photos):
+    assert not share_says(make_share()["url"])
+
+
+def test_a_link_sent_before_this_is_cleaned_as_it_is_read(named, photos):
+    """The frozen record is read to render, never edited to render."""
+    share = make_share()
+    row = aa._connect().execute("SELECT snapshot FROM catalogue_shares WHERE id=?",
+                                (share["id"],)).fetchone()
+    old = json.loads(row["snapshot"])
+    old["products"][0].update(
+        name="Jasani Eco Bottle", desc="Made by Jasani. Holds 500 ml.",
+        specs=[["Brand", "Jasani"], ["Material", "Steel"]], cats=["Jasani", "Drinkware"])
+    frozen = json.dumps(old)
+    with aa._lock:
+        aa._connect().execute("UPDATE catalogue_shares SET snapshot=? WHERE id=?",
+                              (frozen, share["id"]))
+        aa._connect().commit()
+    cs._SNAPSHOTS.clear()
+    assert not share_says(share["url"])
+    first = client.get(share["url"] + "/p/0.json").json()["product"]
+    assert first["name"] == "Eco Bottle" and first["desc"] == "Holds 500 ml."
+    assert first["specs"] == [["Material", "Steel"]] and first["cats"] == ["Drinkware"]
+    kept = aa._connect().execute("SELECT snapshot FROM catalogue_shares WHERE id=?",
+                                 (share["id"],)).fetchone()["snapshot"]
+    assert kept == frozen
+
+
+# ---------------- and the integration is where it was ----------------
+
+def test_the_integration_keeps_its_own_names():
+    assert config.JASANI_HOSTS == {"ksa": "www.giftsksa.com", "uae": "www.jasani.ae"}
+    assert {"jasani.view", "jasani.refresh", "jasani.prices",
+            "jasani.visibility"} <= set(aa.PERMISSIONS)
+    assert {"/api/admin/jasani", "/api/admin/jasani/items",
+            "/api/admin/jasani/refresh"} <= set(client.app.openapi()["paths"])

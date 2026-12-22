@@ -430,7 +430,7 @@ def items_to_pdf(items: list[dict], *, market: str, with_prices: bool,
                  currency: str = "", note: str = "") -> bytes:
     """The filtered item list as a branded table."""
     pdf = _Pdf()
-    pdf.header(f"Jasani items — {market.upper()}",
+    pdf.header(f"Corporate Gifts items — {market.upper()}",
                f"{len(items)} item(s) · {time.strftime('%d %b %Y %H:%M')}"
                + (f" · {note}" if note else ""))
     if with_prices:

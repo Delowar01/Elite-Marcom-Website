@@ -1719,7 +1719,7 @@ def start(by: str, market: str, total: int) -> str:
             "share": None,
             # how much supplier price text had to be removed — counts only
             "sanitizedProducts": 0, "sanitizedFields": 0,
-            "filename": f"Elite-Marcom-Jasani-Catalogue-"
+            "filename": f"Elite-Marcom-Corporate-Gifts-Catalogue-"
                         f"{market.upper()}-{stamp}.pdf",
         }
     return token
