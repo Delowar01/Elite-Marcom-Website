@@ -80,6 +80,16 @@ documentation). Non-negotiable rules from it:
   never mix markets.
 - No public prices, no online payment, no automatic supplier orders. The Order API
   needs separate written authorization — do not wire it to the public site.
+- **Nobody reads the supplier's name.** On screen, in a file name, a heading, a
+  column, a message or a document it is *Corporate Gifts*. The module, the
+  permissions, `/api/admin/jasani/…`, the environment variables, the tables,
+  the log tags and the audit's stored action names keep theirs — the panel
+  translates the last through `auditName`. A product's own text loses the name
+  in `_read_cache` (`without_supplier_name`: a word from a short value, the
+  whole sentence from a description), and a share made earlier is cleaned as
+  it is read. `tests/test_supplier_name.py` reads every surface. Still
+  supplier-hosted: the picture addresses, and a printing manual when the
+  supplier's own PDF is what we pass on.
 - **Internal-only supplier fields.** `blocked_qty` and `list_price` are
   captured but never ride on a product: the stock and price merges park them
   under `_INT_KEY`, and `_write_cache` — the single choke point that
@@ -150,6 +160,13 @@ documentation). Non-negotiable rules from it:
   changed. The listing also returns `ids`, every matching id, so **Select all
   filtered** needs no second request and no five hundred checkboxes in the
   document.
+  **A search is up to 500 terms, and one function reads it.** "Only 20
+  results" was a cap on *terms*: a pasted column of codes was cut to its first
+  twenty in the browser and in five places on the server. `search_terms` and
+  `MAX_SEARCH_TERMS` are the only copy now, and the panel is told the figure
+  (`maxTerms`). The panel **posts** its question, because 500 codes do not fit
+  in an address; the GET routes still answer and share the same code. The
+  count is never capped — a broad word reports every match, 500 to a page.
   **One filter contract, or the screen and the catalogue disagree.**
   Production had a dialog promising "All filtered items: 456" and a Create
   link answering "That is 881 products", and two independent faults each
@@ -667,6 +684,17 @@ documentation). Non-negotiable rules from it:
     the OFL requires the notice to be bundled with the font software, so
     moving or trimming it is a licence matter, not tidying. Never write
     licence text by hand.
+
+- **The back cover is an approved PDF, copied and not redrawn**
+  (`server/back_cover.py`, `server/data/back-cover/ksa.pdf`).
+  `Document.finish` adds it as the last page of every catalogue, downloaded or
+  shared: vector, fonts and links as they are, pictures repacked without loss.
+  It has no page number and is not in the contents. A test pins the file's
+  hash and compares the page with the file pixel by pixel. **The artwork names
+  Saudi Arabia and a Saudi number, so a UAE catalogue has no back cover** until
+  UAE artwork is approved — then it is a file and one line in `ARTWORK`. Never
+  edit the numbers. It adds about 2.3 MB to a KSA catalogue, once, so the size
+  table above is without it.
 
 - **A shared web catalogue is a frozen copy, not a live view**
   (`server/catalogue_share.py`, `catalogue_shares` and `catalogue_assets` in
@@ -1191,6 +1219,16 @@ documentation). Non-negotiable rules from it:
   opaquely.
 - Backups (Operations) carry content, design, settings, rentals and media —
   never customer submissions, which stay encrypted with their own retention.
+  **A backup is an uploaded file, so nothing in it is trusted** — not a member
+  name and not a row. `_load` checks the size, the expanded size, the checksums
+  and the shape; `_plan_files` gives every member a place through `_under` (or
+  refuses it); `_plan_rows` builds every statement; and only then does
+  `restore` change anything, in one transaction. A stored path is checked again
+  where it is *used* (`catalogue_share.pdf_path`, `media.override_name_ok`,
+  `content.page_slug_ok`), because a row can arrive by restore. A new store in
+  the backup needs all of this. What was refused is counted (`refused`), shown
+  in the panel and audited. The restore and inspect routes accept up to 80 MB,
+  from a signed-in admin only.
 - Arabic publishes a full RTL edition under `/ar/` when `site.languages`
   includes `ar`; both editions are baked by the same publish action.
 - Workflow: develop on `claude/markdown-file-instructions-y9jr50`, push, and
