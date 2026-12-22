@@ -528,15 +528,21 @@ def test_a_list_has_no_more_rows_than_the_website_can_read(stores, monkeypatch, 
     not_put_back(second)
 
 
-@pytest.mark.parametrize("key", list(backup.MOST))
+#: what the server was measured with. Written out here and not read from
+#: `backup.MOST`, or a list that lost its limit would lose its test with it
+MEASURED = {"content": (10_000, 10), "designs": (1_000, 10), "collections": (5_000, 10),
+            "customPages": (300, 1), "jobPosts": (1_000, 10), "jobSlugs": (5_000, 1),
+            "jasaniHidden": (50_000, 20), "media": (20_000, 20), "rentals": (10_000, 10)}
+
+
+@pytest.mark.parametrize("key", MEASURED)
 def test_every_one_of_them_is_as_long_as_was_measured_and_no_longer(stores, key):
     """The real figure, one over: nothing here is set for the test."""
-    most = {"content": 10_000, "designs": 1_000, "collections": 5_000, "customPages": 300,
-            "jobPosts": 1_000, "jobSlugs": 5_000, "jasaniHidden": 50_000, "media": 20_000,
-            "rentals": 10_000}
+    rows, mb = MEASURED[key]
     with pytest.raises(backup.BackupTooMany):
-        backup.inspect(archive(**{key: rows_of(key, most[key] + 1)}))
-    backup.inspect(archive(**{key: rows_of(key, most[key])}))
+        backup.inspect(archive(**{key: rows_of(key, rows + 1)}))
+    backup.inspect(archive(**{key: rows_of(key, rows)}))
+    assert backup.MOST[key][1] == mb * backup.MB, "how much text of one kind was measured too"
 
 
 @pytest.mark.parametrize("key", ["content", "jobPosts", "rentals", "customPages"])
@@ -776,10 +782,12 @@ def in_one(data: str) -> bytes:
 
 
 @pytest.mark.skipif(platform.libc_ver()[0] != "glibc", reason="this is about its memory")
-def test_and_so_does_what_was_in_small_pieces(tmp_path):
+@pytest.mark.parametrize("refused", [False, True])
+def test_and_so_does_what_was_in_small_pieces(tmp_path, refused):
     """Fifty thousand names are not one large block. Each thread that had read
     such a file kept 40 to 70 MB, and the panel's work goes to any of forty."""
     names = [f"media/{n:05d}\U0001f600" + "a" * 103 for n in range(20_000)]
+    names += names[:1] if refused else []         # the same name twice
     (tmp_path / "b.zip").write_bytes(archive([(name, b"") for name in names]))
     code = """if True:
         import re, sys, threading
@@ -791,7 +799,11 @@ def test_and_so_does_what_was_in_small_pieces(tmp_path):
 
         def check(turn, after):
             turn.wait()
-            assert backup.inspect(open(sys.argv[1], "rb"))
+            try:
+                said = bool(backup.inspect(open(sys.argv[1], "rb")))
+            except backup.BackupError:
+                said = "refused"
+            assert said == (sys.argv[2] or True)
             after.set()
             everybody.wait()                      # a thread that has ended gives its own back
 
@@ -804,7 +816,8 @@ def test_and_so_does_what_was_in_small_pieces(tmp_path):
         print(used() - was)
         everybody.wait()
     """
-    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "b.zip")], cwd=config.BASE_DIR,
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "b.zip"),
+                           "refused" if refused else ""], cwd=config.BASE_DIR,
                           capture_output=True, text=True, timeout=100)
     assert int(done.stdout) < 25, done.stderr
 

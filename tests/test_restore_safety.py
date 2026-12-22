@@ -442,8 +442,10 @@ def test_an_import_does_not_run_into_a_restore(stores):
         assert r.status_code == 503 and "being restored" in r.json()["detail"]
     token = upload().json()["token"]
     by = "owner@elitemarcom.com"
+    job = rental_import.get_job(token, by)
     with maintenance.alone():
-        rental_import.run_job(token, by)
+        assert rental_import.start(job)
+        rental_import.run_job(job)
     job = rental_import.job_public(rental_import.get_job(token, by))
     assert job["state"] == "done" and job["counts"]["created"] == 0
     assert "being restored" in job["failures"][-1]["message"]
@@ -465,7 +467,9 @@ def test_a_restore_waits_for_an_import_that_is_already_running(stores, monkeypat
         real(products)
 
     monkeypatch.setattr(content, "_write_rentals", write)
-    rental_import.run_job(token, "owner@elitemarcom.com")
+    job = rental_import.get_job(token, "owner@elitemarcom.com")
+    assert rental_import.start(job)
+    rental_import.run_job(job)
     assert len(tried) == 3
     assert len([i for i in content.rentals_load()[0] if i["id"].startswith("rent-c")]) >= 60
 

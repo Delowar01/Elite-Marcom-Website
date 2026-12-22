@@ -667,15 +667,15 @@ def _unpacked(z: zipfile.ZipFile, name: str):
 
 
 class _Archive(zipfile.ZipFile):
-    """An uploaded zip, read no more than `MAX_READ` at a time. Closing it
-    closes the file, if it was opened here."""
+    """An uploaded zip, read no more than `most` at a time, the list of what it
+    holds included. Closing it closes the file, if it was opened here."""
 
-    def __init__(self, source):
+    def __init__(self, source, most: int | None = None):
         self._source, self._opened = source, isinstance(source, Path)
         if self._opened:
             self._source = source.open("rb")
         try:
-            super().__init__(_Bounded(self._source))
+            super().__init__(_Bounded(self._source, most or MAX_READ))
             #: how long the list of what it holds is
             self.index = self._source.seek(0, os.SEEK_END) - self.start_dir
         except BaseException:
@@ -689,17 +689,17 @@ class _Archive(zipfile.ZipFile):
 
 
 class _Bounded:
-    """A file that does not hand out more than `MAX_READ` at once."""
+    """A file that does not hand out more than `most` at once."""
 
-    def __init__(self, f):
-        self._f, self.seek, self.tell = f, f.seek, f.tell
+    def __init__(self, f, most: int):
+        self._f, self.seek, self.tell, self._most = f, f.seek, f.tell, most
 
     def seekable(self) -> bool:
         return True
 
     def read(self, size: int = -1) -> bytes:
-        got = self._f.read(MAX_READ + 1 if size < 0 else min(size, MAX_READ + 1))
-        if len(got) > MAX_READ:
+        got = self._f.read(self._most + 1 if size < 0 else min(size, self._most + 1))
+        if len(got) > self._most:
             raise BackupTooLarge
         return got
 

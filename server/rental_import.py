@@ -19,6 +19,7 @@ import csv
 import io
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -33,14 +34,19 @@ from . import config, maintenance
 
 MAX_ROWS = 2000              # a spreadsheet longer than this is a mistake
 MAX_SHEET_BYTES = 12 * 1024 * 1024
+MAX_SHEET_UNPACKED = 48 * 1024 * 1024     # and a workbook once it is unpacked
 MAX_ZIP_BYTES = 96 * 1024 * 1024
 MAX_ZIP_ENTRIES = 4000
 MAX_ZIP_UNCOMPRESSED = 320 * 1024 * 1024   # zip-bomb ceiling
 MAX_ZIP_RATIO = 200                        # per-entry compression ratio ceiling
+#: how much of an archive is in memory at once, its list of names included.
+#: 4,000 pictures in folders with long names are a list of 1 MB
+ZIP_READ_BYTES = 2 * 1024 * 1024
 IMAGE_URL_TIMEOUT_S = 20
 MAX_IMAGE_BYTES = 15 * 1024 * 1024         # matches media.LIBRARY_MAX_BYTES
 IMAGE_COLUMNS = 5                          # image_1 … image_5
 STAGE_TTL_S = 30 * 60
+MAX_STAGED = 8               # checked and not started, of everybody together
 BATCH_SIZE = 25
 KEEP_HISTORY = 50
 
@@ -265,7 +271,15 @@ def _rows_from_xlsx(data: bytes) -> list[dict]:
             "XLSX support needs the openpyxl package. Install the site's requirements "
             "again, or save the sheet as CSV and upload that.")
     try:
+        # what each part says it is: zipfile hands out no more than that
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            unpacked = sum(part.file_size for part in z.infolist())
+        if unpacked > MAX_SHEET_UNPACKED:
+            raise ImportError_("That workbook holds too much. Please save only the sheet "
+                               "with the items, or save it as CSV.")
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except ImportError_:
+        raise
     except Exception:
         raise ImportError_("That file could not be opened as an Excel workbook.")
     try:
@@ -340,13 +354,22 @@ class ZipImages:
 
     Nothing is ever extracted to disk: an entry is read into memory only when
     a row asks for it, and only after its declared size has been checked.
+    `source` is the open file the upload is in, or its bytes. It is read from
+    there and never whole, and it is the caller's to close.
     """
 
-    def __init__(self, data: bytes):
-        if len(data) > MAX_ZIP_BYTES:
+    def __init__(self, source):
+        from . import backup
+
+        if isinstance(source, bytes):
+            source = io.BytesIO(source)
+        source.seek(0, os.SEEK_END)
+        if source.tell() > MAX_ZIP_BYTES:
             raise ImportError_("The images ZIP must be 96 MB or smaller.")
         try:
-            self._zf = zipfile.ZipFile(io.BytesIO(data))
+            self._zf = backup._Archive(source, ZIP_READ_BYTES)
+        except backup.BackupTooLarge:
+            raise ImportError_(f"The ZIP holds more than {MAX_ZIP_ENTRIES} files.")
         except Exception:
             raise ImportError_("That file could not be opened as a ZIP archive.")
         self._by_name: dict[str, str] = {}
@@ -393,16 +416,8 @@ class ZipImages:
         if info.file_size > MAX_IMAGE_BYTES:
             raise ImportError_(f"“{wanted}” is larger than 15 MB.")
         with self._zf.open(info) as fh:
-            data = fh.read(MAX_IMAGE_BYTES + 1)
-        if len(data) > MAX_IMAGE_BYTES:
-            raise ImportError_(f"“{wanted}” is larger than 15 MB.")
-        return data
-
-    def close(self) -> None:
-        try:
-            self._zf.close()
-        except Exception:
-            pass
+            # never more than it declared, which zipfile sees to
+            return b"".join(iter(lambda: fh.read(ZIP_READ_BYTES), b""))
 
 
 # ---------------- remote image URLs ----------------
@@ -798,33 +813,38 @@ def summarise(results: list[dict]) -> dict:
 
 
 # ---------------- staged jobs ----------------
+#
+# What waits between the check and the import is the checked rows. The archive
+# is not among them: its pictures are in the library by then, and nothing reads
+# it again. It used to wait too, for half an hour, up to 96 MB for every time
+# somebody corrected a cell and checked once more.
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 _write_lock = threading.Lock()
 
 
-def _prune_jobs(now: float) -> None:
-    for token, job in list(_jobs.items()):
-        if now - job["created"] > STAGE_TTL_S:
-            _drop(token)
+def _over(job: dict) -> bool:
+    return job["state"] != "running" and time.time() - job["created"] > STAGE_TTL_S
 
 
-def _drop(token: str) -> None:
-    job = _jobs.pop(token, None)
-    if job and job.get("zip") is not None:
-        job["zip"].close()
-        job["zip"] = None
+def stage(results: list[dict], filename: str, options: dict, by: str) -> str:
+    """Keep what was checked until it is run, and return the token for it.
 
-
-def stage(rows: list[dict], results: list[dict], filename: str, options: dict,
-          zip_images: ZipImages | None, by: str) -> str:
+    One for each person: whoever checks again has the new one, and the one
+    before it goes. An import that has begun is never let go.
+    """
     token = secrets.token_urlsafe(18)
     with _jobs_lock:
-        _prune_jobs(time.time())
+        for old, job in list(_jobs.items()):
+            if _over(job) or (job["by"] == by and job["state"] != "running"):
+                del _jobs[old]
+        waiting = [old for old, job in _jobs.items() if job["state"] != "running"]
+        for old in waiting[:max(0, len(waiting) - MAX_STAGED + 1)]:      # the oldest first
+            del _jobs[old]
         _jobs[token] = {
             "created": time.time(), "by": by, "filename": filename,
-            "options": options, "results": results, "zip": zip_images,
+            "options": options, "results": results,
             "state": "staged", "done": 0,
             "counts": {"created": 0, "updated": 0, "skipped": 0, "failed": 0},
             "failures": [], "started": 0, "finished": 0,
@@ -837,10 +857,22 @@ def get_job(token: str, by: str) -> dict | None:
         job = _jobs.get(token)
         if job is None or job["by"] != by:
             return None
-        if time.time() - job["created"] > STAGE_TTL_S:
-            _drop(token)
+        if _over(job):
+            del _jobs[token]
             return None
         return job
+
+
+def start(job: dict) -> bool:
+    """Say that this import has begun, once: a second click is told no. From
+    here it stays until it is over, and for half an hour from now."""
+    with _jobs_lock:
+        if job["state"] != "staged":
+            return False
+        job["state"] = "running"
+        job["created"] = time.time()
+        job["started"] = int(job["created"])
+        return True
 
 
 def job_public(job: dict) -> dict:
@@ -890,19 +922,11 @@ def _write_rows(job: dict, todo: list[dict]) -> None:
             job["done"] += 1
 
 
-def run_job(token: str, by: str) -> None:
-    """Write the staged rows, a batch at a time. Each batch is persisted with
-    the inventory's own atomic replace, so a failure late in a long import
-    leaves the items already written intact rather than rolling the lot back."""
-    job = get_job(token, by)
-    if job is None:
-        return
-    with _jobs_lock:
-        if job["state"] != "staged":
-            return                      # a second click cannot start it twice
-        job["state"] = "running"
-        job["started"] = int(time.time())
-
+def run_job(job: dict) -> None:
+    """Write the rows of an import that `start` said yes to, a batch at a time.
+    Each batch is persisted with the inventory's own atomic replace, so a
+    failure late in a long import leaves the items already written intact
+    rather than rolling the lot back."""
     todo = [r for r in job["results"] if r["action"] in ("create", "update")]
     job["counts"]["skipped"] = sum(1 for r in job["results"] if r["action"] == "skip")
     for r in job["results"]:
@@ -927,10 +951,6 @@ def run_job(token: str, by: str) -> None:
                                 "message": f"import stopped: {exc.__class__.__name__}"})
     finally:
         job["finished"] = int(time.time())
-        with _jobs_lock:
-            if job.get("zip") is not None:
-                job["zip"].close()
-                job["zip"] = None
         record_history(job)
 
 

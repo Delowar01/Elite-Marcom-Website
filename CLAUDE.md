@@ -1229,10 +1229,16 @@ documentation). Non-negotiable rules from it:
   stored once. The columns come from `COLUMNS`, which is what the template is
   generated from: add a rental field and the template gains it rather than
   going stale. Two phases, always: `/import/validate` parses, checks and
-  resolves every image but **creates nothing**, staging the job in memory
-  under a token that expires in 30 minutes and takes its copy of the upload
-  with it; `/import/run` is the only thing that writes, and a second click on
-  a staged token is refused rather than importing twice. Items are matched on
+  resolves every image but **creates nothing**, staging the checked rows in
+  memory under a token that expires in 30 minutes; `/import/run` is the only
+  thing that writes, and a second click on a staged token is refused rather
+  than importing twice. **Only the rows wait, never the archive**: its pictures
+  are in the library once the check is over and nothing reads it again, and
+  keeping it (up to 96 MB, for every time a cell was corrected and checked
+  once more) ended a server of 512 MB at the seventh check. It is read from
+  the temporary file the upload is in, a piece at a time. Each person has one
+  check waiting, the newest, and all of them together `MAX_STAGED`; an import
+  that has begun (`start`) is never let go. Items are matched on
   `id` — the permanent identifier, never the name — and the default is
   **skip**, so a re-import cannot overwrite. An update applies only the cells
   that were filled in; a blank cell leaves the value alone and `[clear]` is

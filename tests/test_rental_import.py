@@ -8,8 +8,11 @@ a request to a private address, a formula in a downloaded report.
 """
 from __future__ import annotations
 
+import gc
 import io
+import os
 import time
+import tracemalloc
 import zipfile
 
 import pytest
@@ -541,7 +544,6 @@ def test_a_zip_entry_can_only_ever_name_a_file_inside_the_archive():
     assert zi.read("passwd.png").startswith(b"\x89PNG")
     with pytest.raises(ri.ImportError_):
         zi.read("../../../etc/passwd")
-    zi.close()
 
 
 def test_an_executable_inside_the_zip_is_never_offered_to_a_row():
@@ -549,7 +551,6 @@ def test_an_executable_inside_the_zip_is_never_offered_to_a_row():
                     "macro.exe": b"MZ\x90\x00", "notes.txt": b"hello"})
     zi = ri.ZipImages(z)
     assert zi.names() == {"ok.png"}
-    zi.close()
     r = validate(sheet_csv([base_row(id="rent-exe", image_1="payload.sh")]),
                  zip_bytes=z).json()
     assert r["rows"][0]["action"] == "error"
@@ -709,6 +710,178 @@ def test_the_same_import_cannot_be_run_twice_by_a_double_click():
                         headers=csrf())
     assert again.status_code == 200 and again.json()["started"] is False
     assert rentals()["rent-twice"] == created_once
+
+
+# ---------------- what a check leaves behind ----------------
+
+OWNER = "owner@elitemarcom.com"
+MB = 1024 * 1024
+
+
+def heavy_zip(mb: int = 12) -> bytes:
+    """An archive as a photographer sends it: one picture a row asks for, and a lot beside it."""
+    return images_zip({"chair.png": png_bytes(), "others.jpg": os.urandom(mb * MB)})
+
+
+def test_a_check_does_not_keep_the_archive():
+    """Its pictures are in the library before the preview is shown and nothing
+    reads it again, but it stayed in memory for half an hour: the same 84 MB
+    checked seven times ended the server."""
+    archive, sheet = heavy_zip(), sheet_csv([base_row(id="rent-heavy", image_1="chair.png")])
+    for _ in range(2):
+        assert validate(sheet, zip_bytes=archive).json()["summary"]["images"] == 1
+    gc.collect()
+    tracemalloc.start()
+    try:
+        for _ in range(3):
+            d = validate(sheet, zip_bytes=archive).json()
+        gc.collect()
+        assert tracemalloc.get_traced_memory()[0] < 4 * MB
+    finally:
+        tracemalloc.stop()
+    assert d["hasZip"] and d["zipImages"] == ["chair.png", "others.jpg"]
+    run_import(d["token"])
+    picture = rentals()["rent-heavy"]["images"][0]
+    assert client.get(picture["src"] if isinstance(picture, dict) else picture).status_code == 200
+
+
+def test_nor_is_it_in_memory_while_it_is_checked(tmp_path):
+    path = tmp_path / "images.zip"
+    path.write_bytes(heavy_zip())
+    with path.open("rb") as fh:
+        tracemalloc.start()
+        try:
+            assert ri.ZipImages(fh).read("chair.png") == png_bytes()
+            assert tracemalloc.get_traced_memory()[1] < 2 * MB
+        finally:
+            tracemalloc.stop()
+
+
+def test_an_archive_of_half_a_million_names_is_refused_before_they_are_read():
+    """46 MB of nothing but names, and 600 MB to find out how many there are."""
+    archive = images_zip({f"{n:06d}.png": b"" for n in range(60_000)})
+    tracemalloc.start()
+    try:
+        with pytest.raises(ri.ImportError_, match="more than 4000 files"):
+            ri.ZipImages(archive)
+        assert tracemalloc.get_traced_memory()[1] < 6 * MB
+    finally:
+        tracemalloc.stop()
+
+
+def test_an_archive_over_the_limit_is_refused(monkeypatch):
+    archive = heavy_zip(1)
+    monkeypatch.setattr(ri, "MAX_ZIP_BYTES", len(archive))
+    assert ri.ZipImages(archive).names()
+    monkeypatch.setattr(ri, "MAX_ZIP_BYTES", len(archive) - 1)
+    with pytest.raises(ri.ImportError_, match="96 MB or smaller"):
+        ri.ZipImages(archive)
+
+
+def test_as_many_pictures_as_there_may_be_are_all_offered():
+    """With the long names a camera and three folders give them."""
+    names = [f"{'Riyadh showroom ' * 6}/2026-12/{'chair ' * 12}{n:04d}.jpg" for n in range(ri.MAX_ZIP_ENTRIES)]
+    assert len(ri.ZipImages(images_zip(dict.fromkeys(names, b""))).names()) == ri.MAX_ZIP_ENTRIES
+
+
+def test_a_large_photograph_that_is_not_compressed_is_read_whole():
+    photo, buf = os.urandom(14 * MB), io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("a.jpg", photo)
+    assert ri.ZipImages(buf.getvalue()).read("a.jpg") == photo
+
+
+def test_a_sheet_that_is_too_large_is_not_read_to_the_end(monkeypatch):
+    """The upload may be 110 MB, the sheet 12."""
+    from starlette.datastructures import UploadFile
+
+    taken, read = [], UploadFile.read
+
+    async def counted(self, size=-1):
+        data = await read(self, size)
+        taken.append(len(data))
+        return data
+
+    monkeypatch.setattr(UploadFile, "read", counted)
+    monkeypatch.setattr(ri, "MAX_SHEET_BYTES", 1000)
+    res = validate(b"id,name,category\n" + b"x" * 3 * MB)
+    assert res.status_code == 400 and "12 MB" in res.json()["detail"]
+    assert max(taken) <= 1001
+
+
+def workbook_with(more: int) -> bytes:
+    """A workbook of one row, and `more` bytes in it that compress to nothing."""
+    out = io.BytesIO(ri.template_xlsx(["Seating"]))
+    with zipfile.ZipFile(out, "a", zipfile.ZIP_DEFLATED) as z, z.open("xl/more.xml", "w") as fh:
+        for _ in range(more // MB):
+            fh.write(b" " * MB)
+    return out.getvalue()
+
+
+def test_a_workbook_that_unpacks_to_far_more_than_it_says_is_refused():
+    """700 KB that become 700 MB took 1.4 GB to open. The longest sheet the
+    form would accept, every cell of 2,000 rows full, unpacks to 29 MB."""
+    assert ri.parse_sheet(workbook_with(35 * MB), "a.xlsx") is not None
+    with pytest.raises(ri.ImportError_, match="too much"):
+        ri.parse_sheet(workbook_with(60 * MB), "a.xlsx")
+
+
+def test_a_new_check_replaces_the_one_before_it():
+    first, second = (validate(sheet_csv([base_row(id=f"rent-check-{n}")])).json()["token"] for n in "ab")
+    assert ri.get_job(first, OWNER) is None and ri.get_job(second, OWNER)
+    res = client.post("/api/admin/rentals/import/run", json={"token": first}, headers=csrf())
+    assert res.status_code == 404 and "upload the file again" in res.json()["detail"]
+    assert run_import(second)["counts"]["created"] == 1
+
+
+def test_but_not_somebody_else_s():
+    mine = validate(sheet_csv([base_row(id="rent-mine-2")])).json()["token"]
+    theirs = ri.stage([], "b.csv", {}, "someone.else@example.com")
+    validate(sheet_csv([base_row(id="rent-mine-3")]))
+    assert ri.get_job(theirs, "someone.else@example.com") and ri.get_job(mine, OWNER) is None
+
+
+def test_however_many_people_check_only_the_latest_are_kept():
+    held = [ri.stage([], "a.csv", {}, f"person{n}@example.com") for n in range(ri.MAX_STAGED + 3)]
+    kept = [bool(ri.get_job(token, f"person{n}@example.com")) for n, token in enumerate(held)]
+    assert kept == [False] * 3 + [True] * ri.MAX_STAGED
+
+
+def test_an_import_that_has_begun_is_not_let_go(monkeypatch):
+    """Not by the next check, not by the half hour, and not in the moment
+    between its request and the thread that writes it."""
+    begun = []
+    monkeypatch.setattr(ri, "run_job", begun.append)
+    token = validate(sheet_csv([base_row(id="rent-begun")])).json()["token"]
+    res = client.post("/api/admin/rentals/import/run", json={"token": token}, headers=csrf())
+    assert res.json()["started"] and res.json()["job"]["state"] == "running"
+    monkeypatch.undo()
+    begun[0]["created"] -= ri.STAGE_TTL_S + 5
+    validate(sheet_csv([base_row(id="rent-next")]))
+    for n in range(ri.MAX_STAGED):
+        ri.stage([], "a.csv", {}, f"person{n}@example.com")
+    assert ri.get_job(token, OWNER)["state"] == "running"
+    ri.run_job(begun[0])
+    assert ri.get_job(token, OWNER) is None, "over, and more than half an hour old"
+    assert "rent-begun" in rentals()
+
+
+def test_one_that_could_not_begin_can_be_run_again(monkeypatch):
+    """The entry in the log comes first, and that can fail: marked as running
+    by then, it would never run and never go."""
+    token = validate(sheet_csv([base_row(id="rent-again")])).json()["token"]
+    monkeypatch.setattr(aa, "audit", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        client.post("/api/admin/rentals/import/run", json={"token": token}, headers=csrf())
+    monkeypatch.undo()
+    assert run_import(token)["counts"]["created"] == 1
+
+
+def test_one_that_is_run_at_the_last_minute_can_still_show_its_result():
+    token = validate(sheet_csv([base_row(id="rent-late")])).json()["token"]
+    ri.get_job(token, OWNER)["created"] -= ri.STAGE_TTL_S - 1
+    assert run_import(token)["counts"]["created"] == 1
+    assert time.time() - ri.get_job(token, OWNER)["created"] < 60
 
 
 # ---------------- permissions and CSRF ----------------

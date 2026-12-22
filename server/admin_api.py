@@ -2557,28 +2557,21 @@ async def _rental_import(request: Request, session, file: StarletteUpload,
                          images: StarletteUpload | None, options: dict) -> dict:
     from . import content, rental_import as ri
 
-    sheet = await file.read()
+    sheet = await file.read(ri.MAX_SHEET_BYTES + 1)
     zip_images = None
     try:
         rows = ri.parse_sheet(sheet, file.filename or "")
-        if images is not None and (images.filename or "").strip():
-            zip_bytes = await images.read()
-            if zip_bytes:
-                zip_images = ri.ZipImages(zip_bytes)
+        if images is not None and (images.filename or "").strip() and images.size:
+            zip_images = ri.ZipImages(images.file)
         products, _ = content.rentals_load()
         resolver = ri._Resolver(zip_images, session["email"])
         with maintenance.writing():           # it stores the pictures it finds
             results = ri.validate_rows(rows, products, resolver, options)
     except maintenance.Busy as exc:
-        if zip_images is not None:
-            zip_images.close()
         raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "30"})
     except Exception as exc:
-        if zip_images is not None:
-            zip_images.close()
         raise _import_err(exc)
-    token = ri.stage(rows, results, file.filename or "import", options, zip_images,
-                     session["email"])
+    token = ri.stage(results, file.filename or "import", options, session["email"])
     summary = ri.summarise(results)
     aa.audit(session, "rental.import.validated", "rentals",
              {"file": (file.filename or "")[:120], **summary}, _ip_hash(request))
@@ -2609,14 +2602,14 @@ async def admin_rental_import_run(request: Request, body: ImportRunBody,
     if job is None:
         raise HTTPException(status_code=404, detail=(
             "That import has expired. Please upload the file again."))
-    if job["state"] != "staged":
+    if job["state"] == "staged":          # first, for it may fail: then nothing has begun
+        aa.audit(session, "rental.import.started", "rentals",
+                 {"file": job["filename"][:120], **ri.summarise(job["results"])}, _ip_hash(request))
+    if not ri.start(job):
         # a double-click lands here rather than importing twice
         return {"started": False, "job": ri.job_public(job)}
-    summary = ri.summarise(job["results"])
-    aa.audit(session, "rental.import.started", "rentals",
-             {"file": job["filename"][:120], **summary}, _ip_hash(request))
     asyncio.get_event_loop().run_in_executor(
-        None, ri.run_job, body.token, session["email"])
+        None, ri.run_job, job)
     return {"started": True, "job": ri.job_public(job)}
 
 
