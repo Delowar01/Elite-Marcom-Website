@@ -317,8 +317,9 @@ def test_a_banded_catalogue_is_still_price_free_end_to_end():
 
     from server import catalogue_share as cs
 
-    frozen = cs.snapshot_of({"id": job["share"]["id"]})
-    cs.assert_snapshot_price_free(frozen.get("products") or [])
+    frozen = cs.snapshot_of(cs.resolve(job["share"]["url"].rsplit("/", 1)[-1])[0])
+    assert len(frozen["products"]) == 10
+    cs.assert_snapshot_price_free(frozen["products"])
     blob = client.get(url + "/pdf")
     assert blob.status_code == 200
     cat.assert_price_free(blob.content)

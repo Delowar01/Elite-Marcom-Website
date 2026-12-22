@@ -230,6 +230,26 @@
       });
     });
   }
+  // one after the other: a restore takes the files of a backup in any order,
+  // but only one at a time. `work` answers whether to go on.
+  function eachFile(files, work) {
+    return Array.prototype.reduce.call(files, function (before, f, i) {
+      return before.then(function (go) { return go === false ? false : work(f, i); });
+    }, Promise.resolve(true)).catch(function () {
+      toast("The upload was interrupted. Nothing was changed; please try again.", true);
+    });
+  }
+  function backupRow(b) {
+    var n = b.parts.length;
+    return '<div class="admin-inline-note" style="margin-top:12px;"><p>Backup of ' + esc(when(b.createdAt)) +
+      ", " + esc(fmtBytes(b.bytes)) + (n > 1 ? " in " + n + " files. A restore needs all of them." : ".") +
+      (b.missing ? " " + esc(b.missing) + " picture or document files were already missing on the server." : "") +
+      (b.refused ? " " + esc(b.refused) + " saved entries are damaged and could not be restored from it." : "") +
+      '</p><div class="admin-actions" style="margin-top:6px;">' + b.parts.map(function (p) {
+        return '<a class="btn btn--ghost btn--small" href="' + esc(p.url) + '" download="' + esc(p.name) + '">Download ' +
+          (n > 1 ? "file " + esc(p.part) + " of " + n : "backup") + " (" + esc(fmtBytes(p.bytes)) + ")</a>";
+      }).join("") + "</div></div>";
+  }
   function fmtBytes(n) {
     if (!n) return "0 B";
     if (n < 1024) return n + " B";
@@ -5433,13 +5453,14 @@
           '<div class="admin-panel"><h2>Backups</h2>' +
           '<p class="admin-inline-note" style="margin-bottom:12px;">A backup holds all page content, design changes, settings, rental items and media files. ' +
           'Customer submissions are deliberately excluded — they are encrypted personal data with their own retention rules. ' +
-          (d.lastBackup ? "Last download: " + esc(when(d.lastBackup)) + "." : "No backup downloaded yet.") + "</p>" +
-          '<div class="admin-actions" style="margin-top:0;"><a class="btn btn--primary btn--small" href="/api/admin/backup">Download backup</a></div>' +
+          (d.lastBackup ? "Last backup: " + esc(when(d.lastBackup)) + "." : "No backup made yet.") + "</p>" +
+          '<div class="admin-actions" style="margin-top:0;"><button class="btn btn--primary btn--small" type="button" id="bk-make">Create backup</button></div>' +
+          '<div id="bk-list" aria-live="polite">' + (d.backups || []).map(backupRow).join("") + "</div>" +
           '<h3 class="ins-h3" style="margin-top:20px;">Restore from a backup</h3>' +
           '<form class="admin-form" id="restore-form">' +
-          '<div><label for="rs-file">Backup file (.zip)</label><input type="file" id="rs-file" accept=".zip" required></div>' +
+          '<div><label for="rs-file">Backup files (.zip) — choose every file of the backup</label><input type="file" id="rs-file" accept=".zip" multiple required></div>' +
           '<div><label for="rs-confirm">Type RESTORE to confirm</label><input id="rs-confirm" placeholder="RESTORE" maxlength="10"></div>' +
-          '<div class="full" id="rs-preview"></div>' +
+          '<div class="full" id="rs-preview" aria-live="polite"></div>' +
           '<div class="full admin-actions"><button class="btn btn--ghost btn--small" type="button" id="rs-check">Check file</button>' +
           '<button class="btn btn--ghost btn--small" type="submit">Restore</button>' +
           '<span class="admin-inline-note">Restoring replaces current content, design and settings. Admin accounts and customer requests are untouched.</span></div></form></div>' +
@@ -5487,35 +5508,67 @@
           '<div class="full admin-actions"><button class="btn btn--primary btn--small" type="submit">Save languages</button>' +
           '<span class="admin-inline-note">Press Publish afterwards for the change to reach the live site.</span></div></form></div>';
 
-        document.getElementById("rs-check").addEventListener("click", function () {
-          var f = document.getElementById("rs-file").files[0];
-          if (!f) { toast("Choose a backup file first.", true); return; }
-          var fd = new FormData();
-          fd.append("file", f);
-          apiUpload("/api/admin/backup/inspect", fd).then(function (r2) {
+        document.getElementById("bk-make").addEventListener("click", function () {
+          var btn = this;
+          btn.disabled = true;
+          btn.textContent = "Creating backup…";
+          api("/api/admin/backup", {}).then(function (r2) {
             if (!r2.ok) return apiErr(r2);
-            var c = r2.data.counts;
-            document.getElementById("rs-preview").innerHTML =
-              '<p class="admin-inline-note">Backup from <b>' + esc(r2.data.manifest.createdAtHuman) +
-              "</b> — " + esc(c.content) + " content entries, " + esc(c.designs) + " design records, " +
-              esc(c.rentals) + " rental items, " + esc(c.media) + " media files.</p>";
+            var n = r2.data.parts.length;
+            document.getElementById("bk-list").insertAdjacentHTML("afterbegin", backupRow(r2.data));
+            toast("Backup ready — download " + (n === 1 ? "the file" : "all " + n + " files") + " below.");
+          }, function () {
+            // it is made on the server all the same, and listed when it is done
+            toast("No answer yet. Open this screen again in a few minutes to find the backup.", true);
+          }).then(function () { btn.disabled = false; btn.textContent = "Create backup"; });
+        });
+        document.getElementById("rs-check").addEventListener("click", function () {
+          var files = document.getElementById("rs-file").files;
+          if (!files.length) { toast("Choose a backup file first.", true); return; }
+          var box = document.getElementById("rs-preview");
+          box.innerHTML = "";
+          eachFile(files, function (f) {
+            var fd = new FormData();
+            fd.append("file", f);
+            return apiUpload("/api/admin/backup/inspect", fd).then(function (r2) {
+              if (!r2.ok) { apiErr(r2); return false; }
+              var c = r2.data.counts, m = r2.data.manifest;
+              box.insertAdjacentHTML("beforeend", '<p class="admin-inline-note">' +
+                (m.parts > 1 ? "File " + esc(m.part) + " of " + esc(m.parts) + " of the backup" : "Backup") +
+                " from <b>" + esc(m.createdAtHuman) + "</b> — " + esc(c.content) + " content entries, " +
+                esc(c.designs) + " design records, " + esc(c.rentals) + " rental items, " +
+                esc(c.media) + " media files.</p>");
+              return true;
+            });
           });
         });
         document.getElementById("restore-form").addEventListener("submit", function (e) {
           e.preventDefault();
-          var f = document.getElementById("rs-file").files[0];
-          if (!f) { toast("Choose a backup file first.", true); return; }
+          var files = document.getElementById("rs-file").files;
+          if (!files.length) { toast("Choose a backup file first.", true); return; }
           if (!confirm("Restore this backup? Current content, design and settings will be replaced.")) return;
-          var fd = new FormData();
-          fd.append("file", f);
-          fd.append("confirm", document.getElementById("rs-confirm").value.trim());
-          apiUpload("/api/admin/backup/restore", fd).then(function (r2) {
-            if (!r2.ok) return apiErr(r2);
-            var refused = r2.data.refused || 0;
-            toast("Backup restored — review the pages, then publish." + (refused
-              ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " refused as unsafe." : ""));
-            views.operations();
-          });
+          var word = document.getElementById("rs-confirm").value.trim();
+          var box = document.getElementById("rs-preview"), btn = e.target.querySelector("[type=submit]");
+          btn.disabled = true;
+          eachFile(files, function (f, i) {
+            var fd = new FormData();
+            fd.append("file", f);
+            fd.append("confirm", word);
+            box.innerHTML = '<p class="admin-inline-note">Uploading file ' + (i + 1) + " of " + files.length + "…</p>";
+            return apiUpload("/api/admin/backup/restore", fd).then(function (r2) {
+              if (!r2.ok) { box.innerHTML = ""; apiErr(r2); return false; }
+              if (r2.data.waiting) {
+                box.innerHTML = '<p class="admin-inline-note">Nothing has changed yet. The backup has ' +
+                  esc(r2.data.parts) + " files; still missing: " + esc(r2.data.missing.join(", ")) + ".</p>";
+                return true;
+              }
+              var refused = r2.data.refused || 0;
+              toast("Backup restored — review the pages, then publish." + (refused
+                ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " left out: not something the panel could have saved." : ""));
+              views.operations();
+              return false;
+            });
+          }).then(function () { btn.disabled = false; });
         });
         document.getElementById("sched-form").addEventListener("submit", function (e) {
           e.preventDefault();

@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import config, jasani, mailer, notify, security, storage, supplier_video
+from . import config, jasani, mailer, maintenance, notify, security, storage, supplier_video
 
 config.validate_startup()
 
@@ -48,6 +48,8 @@ MAX_BODY_BYTES = 8 * 1024 * 1024  # generous cap; CV endpoint enforces 5 MB on t
 LARGE_UPLOAD_PATHS = ("/api/admin/rentals/import/validate",
                       "/api/admin/backup/inspect", "/api/admin/backup/restore")
 MAX_LARGE_BODY_BYTES = 110 * 1024 * 1024
+#: Admin requests that change nothing a restore replaces, or are the restore.
+NOT_SAVING = ("/api/admin/backup/inspect", "/api/admin/backup/restore")
 
 
 # ---------------- security headers ----------------
@@ -90,7 +92,19 @@ async def security_headers(request: Request, call_next):
                        and admin_api.current_session(request) is not None)
             if not allowed:
                 return JSONResponse({"detail": "Request too large."}, status_code=413)
-    response = await call_next(request)
+    if (request.method not in ("GET", "HEAD", "OPTIONS")
+            and request.url.path.startswith("/api/admin/")
+            and request.url.path not in NOT_SAVING
+            # whoever is saving makes a restore wait, so not just anybody may
+            and admin_api.current_session(request) is not None):
+        try:
+            with maintenance.writing():
+                response = await call_next(request)
+        except maintenance.Busy as exc:
+            response = JSONResponse({"detail": str(exc)}, status_code=503,
+                                    headers={"Retry-After": "30"})
+    else:
+        response = await call_next(request)
     frameable = request.url.path.startswith("/admin/visual/")
     response.headers["Content-Security-Policy"] = CSP_FRAMEABLE if frameable else CSP
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -887,8 +901,10 @@ async def canonical_giveaway_items(items: list[RequestItem], market: str) -> lis
                  "market": market, "quantity": item.quantity, "stockAtSubmission": available}
         if item.branding and (item.branding.area or item.branding.method or item.branding.note):
             entry["brandingPreference"] = {
-                "area": clean_text(item.branding.area, 120, 0, "branding area") if item.branding.area else "",
-                "method": clean_text(item.branding.method, 120, 0, "branding method") if item.branding.method else "",
+                "area": jasani.without_supplier_name(
+                    clean_text(item.branding.area, 120, 0, "branding area")) if item.branding.area else "",
+                "method": jasani.without_supplier_name(
+                    clean_text(item.branding.method, 120, 0, "branding method")) if item.branding.method else "",
                 "note": clean_multiline(item.branding.note, 500, 0, "branding note") if item.branding.note else "",
                 "status": "pending_technical_review",
             }
@@ -1031,6 +1047,21 @@ async def giveaways_notification(request: Request, body: GiveawayNotification):
     return {"reference": reference}
 
 
+# ---------------- a restore that was cut off ----------------
+
+@app.on_event("startup")
+async def finish_interrupted_restore():
+    """First of all, and before a request is answered: a restore stopped by a
+    crash or a power cut left the new files beside the old database, or the
+    other way round. This puts it back to one or the other."""
+    from . import backup
+
+    try:
+        await asyncio.to_thread(backup.recover_interrupted)
+    except Exception as exc:
+        print(f"[backup] unfinished restore not looked at: {type(exc).__name__}", flush=True)
+
+
 # ---------------- retention cleanup ----------------
 
 @app.on_event("startup")
@@ -1086,12 +1117,15 @@ async def warm_supplier_cache():
 async def start_schedule_task():
     async def loop():
         while True:
-            try:
-                from . import backup
+            from . import backup
 
-                backup.run_due_publish()
-            except Exception:
-                pass
+            # each on its own: one that fails must not cost the others
+            for due in (lambda: backup.recover_interrupted(0), backup.run_due_publish,
+                        backup.sweep):
+                try:
+                    due()
+                except Exception:
+                    pass
             await asyncio.sleep(60)
     asyncio.get_event_loop().create_task(loop())
 

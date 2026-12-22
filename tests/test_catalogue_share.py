@@ -29,8 +29,7 @@ from fastapi.testclient import TestClient
 from server import adminauth as aa
 from server import catalogue as cat
 from server import catalogue_share as cs
-from server import config
-from server import jasani
+from server import config, content, jasani, media
 from server.main import app
 
 client = TestClient(app)
@@ -44,6 +43,12 @@ def admin(tmp_path_factory):
     old_db, old_runtime = aa._DB_PATH, config.RUNTIME_DIR
     aa._DB_PATH = runtime / "admin.db"
     config.RUNTIME_DIR = runtime
+    # every store, or a restore in here would write into the project's own
+    patch = pytest.MonkeyPatch()
+    patch.setattr(media, "MEDIA_DIR", runtime / "media")
+    patch.setattr(media, "GLB_DIR", runtime / "media" / "glb")
+    patch.setattr(media, "OVERRIDES_DIR", runtime / "overrides")
+    patch.setattr(content, "RENTAL_RUNTIME", runtime / "data" / "rental-inventory.json")
     if hasattr(aa._local, "conn"):
         del aa._local.conn
     client.post("/api/admin/bootstrap", json={"email": "owner@elitemarcom.com",
@@ -59,8 +64,13 @@ def admin(tmp_path_factory):
     yield
     client.post("/api/admin/logout", headers=csrf())
     aa._DB_PATH, config.RUNTIME_DIR = old_db, old_runtime
+    patch.undo()
     if hasattr(aa._local, "conn"):
         del aa._local.conn
+
+
+def row_of(share: dict) -> dict:
+    return cs.resolve(share["url"].rsplit("/", 1)[-1])[0]
 
 
 def csrf():
@@ -346,7 +356,7 @@ def test_an_unknown_quantity_never_leaves_the_server(states, photos):
     but a number that answers nothing is not sent to a browser, so it cannot
     be printed by this viewer or by any later one."""
     share = make_share(ids=["3002"])
-    frozen = cs.snapshot_of({"id": share["id"]})["products"][0]
+    frozen = cs.snapshot_of(row_of(share))["products"][0]
     assert frozen["qty"] == 77, "the snapshot is still frozen"
 
     index = client.get(share["url"] + "/index.json")
@@ -384,7 +394,7 @@ def test_an_old_snapshot_renders_without_being_regenerated(states, photos):
     render must not edit what a client is holding.
     """
     share = make_share(ids=["3000", "3001", "3002"])
-    data = cs.snapshot_of({"id": share["id"]})
+    data = cs.snapshot_of(row_of(share))
     #: wind the stored snapshot back to the shape it had before this change
     old = json.loads(json.dumps(data))
     for item in old["products"]:
@@ -1168,3 +1178,51 @@ def test_what_the_viewer_hides_is_really_off_the_page():
         r'<\w+ class="(?P<cls>[^"]+)"[^>]*? id="(?P<id>[\w-]+)"[^>]*? hidden>', html)}
     assert set(hidden) == {"cv-pdf", "cv-chips", "cv-empty", "cv-more", "cv-fail"}
     assert {name: value for name, value in hidden.items() if value != "none"} == {}
+
+
+# ---------------- the back cover is part of a KSA document ----------------
+
+@pytest.fixture
+def no_back_cover(monkeypatch, tmp_path):
+    from server import back_cover
+
+    monkeypatch.setitem(back_cover.ARTWORK, "ksa", tmp_path / "not-here.pdf")
+    back_cover._CACHE.clear()
+    yield
+    back_cover._CACHE.clear()
+
+
+def audited(before: int) -> dict:
+    return {a["action"]: json.loads(a["detail"]) for a in aa.audit_list(40) if a["id"] > before}
+
+
+def told_what_to_do(message: str) -> bool:
+    return "back cover is missing" in message and "server/data/back-cover/ksa.pdf" in message
+
+
+def test_a_ksa_download_without_its_back_cover_fails_and_says_why(snapshot, photos, no_back_cover):
+    before = aa.audit_list(1)[0]["id"]
+    res = client.post("/api/admin/jasani/catalogue", headers=csrf(), json={
+        "market": "ksa", "scope": "selected", "ids": ["2000"]})
+    job = finish(res.json()["token"])
+    assert job["state"] == "failed" and told_what_to_do(job["error"])
+    got = client.get("/api/admin/jasani/catalogue/download", params={"token": res.json()["token"]})
+    assert got.status_code != 200
+    log = audited(before)
+    assert told_what_to_do(log["jasani.catalogue_failed"]["error"])
+    assert "jasani.catalogue_generated" not in log
+
+
+def test_no_link_is_made_whose_download_would_be_short_a_page(snapshot, photos, no_back_cover):
+    before = aa.audit_list(1)[0]["id"]
+    job = finish(start_share(ids=["2000"], allowPdf=True).json()["token"])
+    assert job["state"] == "failed" and told_what_to_do(job["error"])
+    assert cs.listing() == [] and list(cs.pdf_dir().glob("*.pdf")) == []
+    log = audited(before)
+    assert told_what_to_do(log["jasani.share_failed"]["error"])
+    assert "jasani.share_created" not in log
+
+
+def test_a_web_catalogue_without_a_document_needs_no_back_cover(snapshot, photos, no_back_cover):
+    share = make_share(ids=["2000"])
+    assert client.get(share["url"] + "/index.json").json()["count"] == 1

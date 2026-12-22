@@ -8,6 +8,7 @@ own text happens to mention it.
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import pathlib
@@ -319,6 +320,122 @@ def test_a_link_sent_before_this_is_cleaned_as_it_is_read(named, photos):
     kept = aa._connect().execute("SELECT snapshot FROM catalogue_shares WHERE id=?",
                                  (share["id"],)).fetchone()["snapshot"]
     assert kept == frozen
+
+
+def test_the_title_of_a_link_made_before_this_does_not_say_it_to_an_admin(named, photos):
+    """Neither in the list, nor in the answer to a revoke; and the stored title
+    is read to show it, not rewritten."""
+    share = make_share()
+    with aa._lock:
+        aa._connect().execute("UPDATE catalogue_shares SET title=? WHERE id=?",
+                              ("Jasani Winter Gifts 2026", share["id"]))
+        aa._connect().commit()
+    listed = client.get("/api/admin/jasani/catalogue/shares")
+    assert not said(listed.text)
+    assert [s["title"] for s in listed.json()["shares"] if s["id"] == share["id"]] \
+        == ["Winter Gifts 2026"]
+    assert cs.revoke(share["id"], "test")["title"] == "Winter Gifts 2026"
+    gone = client.post("/api/admin/jasani/catalogue/shares/revoke", headers=csrf(),
+                       json={"id": share["id"]})
+    assert gone.status_code == 200 and not said(gone.text)
+    assert aa._connect().execute("SELECT title FROM catalogue_shares WHERE id=?",
+                                 (share["id"],)).fetchone()[0] == "Jasani Winter Gifts 2026"
+
+
+# ---------------- printing areas and methods ----------------
+
+BRANDING = [{"name": "Jasani Front Area", "pricing_products": ["Jasani Laser Engraving", "Screen Print"],
+             "area_width": 50, "area_height": 20},
+            {"name": "Back", "pricing_products": ["JASANI", "UV Print (Jasani)"]}]
+CLEAN = [("Front Area", ["Laser Engraving", "Screen Print"]), ("Back", ["UV Print"])]
+
+
+@pytest.fixture
+def printing(named, monkeypatch):
+    calls = []
+
+    async def fetch(url, host, market, primary=True):
+        calls.append(url)
+        return json.dumps(BRANDING).encode(), "application/json"
+
+    monkeypatch.setattr(jasani, "_fetch", fetch)
+    monkeypatch.setattr(jasani, "_token", lambda market: "t")
+    monkeypatch.setattr(jasani, "_fetch_image_bytes", nothing)
+    return calls
+
+
+async def nothing(url):
+    return None
+
+
+def areas_of() -> list[tuple]:
+    got = asyncio.run(jasani.get_branding_areas("ksa", "2000"))
+    return [(a["name"], a["methods"]) for a in got]
+
+
+def test_printing_areas_and_methods_do_not_say_it(printing):
+    assert areas_of() == CLEAN
+    res = client.get("/api/giveaways/branding?country=ksa&product_id=2000")
+    assert res.status_code == 200 and not said(res.text)
+    assert [b["area"] for b in res.json()["branding"]] == ["Front Area", "Back"]
+
+
+def test_printing_details_cached_before_this_are_cleaned_as_they_are_read(printing):
+    """The cache is kept for a day, and is not worth asking the supplier again."""
+    jasani._branding_cache_path("ksa", "2000").write_text(json.dumps({
+        "fetchedAt": time.time(), "decoder": jasani.BRANDING_DECODER_VERSION,
+        "areas": [{"name": a["name"], "methods": a["pricing_products"]} for a in BRANDING]}))
+    assert areas_of() == CLEAN and printing == []
+
+
+def test_a_printing_manual_we_draw_does_not_say_it(printing):
+    """Nor is yesterday's copy, drawn with the name in it, handed out again."""
+    old = jasani._manual_paths("ksa", "gen2-2000")
+    old[0].write_bytes(b"%PDF the old one")
+    old[1].write_text(json.dumps({"checkedAt": time.time(), "valid": True}))
+    res = client.get("/api/giveaways/manual?country=ksa&product_id=2000")
+    assert res.status_code == 200 and res.content != b"%PDF the old one"
+    assert not said(named_file(res)) and not pdf_says(res.content)
+    assert "Laser Engraving" in cat.extract_text(res.content)
+
+
+# ---------------- a request a customer sent before this ----------------
+
+SENT = {"fullName": "Dana", "email": "d@example.com", "company": "Jasani Trading Est.",
+        "message": "Same as the Jasani sample please.", "productName": "Jasani Eco Bottle",
+        "items": [{"productId": "2000", "code": "JASANI-2000", "name": "Jasani Eco Bottle",
+                   "quantity": 2, "brandingPreference": {
+                       "area": "Jasani Front Area", "method": "Jasani Laser Engraving",
+                       "note": "Like the Jasani one"}}]}
+
+
+def test_a_stored_request_shows_our_words_and_keeps_the_customers():
+    """What the supplier wrote is cleaned as it is read. What a customer wrote
+    is theirs, and a code is an identifier."""
+    from server import mailer, storage
+
+    ref = storage.save_record("giveaway_enquiry", SENT, "", 1)
+    try:
+        shown = client.get(f"/api/admin/requests/{ref}").json()["payload"]
+        emailed = mailer._load_submission(ref)[0]
+    finally:
+        storage.delete_record(ref)
+    item = shown["items"][0]
+    assert (item["name"], shown["productName"]) == ("Eco Bottle", "Eco Bottle")
+    assert item["brandingPreference"] == {"area": "Front Area", "method": "Laser Engraving",
+                                          "note": "Like the Jasani one"}
+    assert (item["code"], shown["company"], shown["message"]) == (
+        "JASANI-2000", SENT["company"], SENT["message"])
+    assert emailed == shown
+
+
+def test_a_new_request_stores_our_words(named, monkeypatch):
+    from server import main
+
+    item = main.RequestItem(productId="2000", quantity=1, branding={
+        "area": "Jasani Front Area", "method": "Laser by Jasani", "note": "Jasani sample"})
+    stored = asyncio.run(main.canonical_giveaway_items([item], "ksa"))[0]["brandingPreference"]
+    assert (stored["area"], stored["method"], stored["note"]) == ("Front Area", "Laser", "Jasani sample")
 
 
 # ---------------- and the integration is where it was ----------------

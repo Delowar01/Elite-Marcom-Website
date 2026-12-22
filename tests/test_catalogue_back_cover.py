@@ -161,14 +161,85 @@ def test_the_price_guard_still_reads_the_whole_document(ksa, monkeypatch):
         catalogue(count=1)
 
 
-def test_artwork_that_cannot_be_read_costs_the_page_and_not_the_catalogue(monkeypatch, tmp_path,
-                                                                          capsys):
-    broken = tmp_path / "ksa.pdf"
-    broken.write_bytes(b"%PDF-1.7 not really")
-    monkeypatch.setitem(back_cover.ARTWORK, "ksa", broken)
+# ---------------- a KSA catalogue without it is not a KSA catalogue ----------------
+
+def renamed(pdf: bytes) -> bytes:
+    """The approved file with one letter changed, every length as it was."""
+    assert pdf.count(b"/Title") == 1
+    return pdf.replace(b"/Title", b"/Titel")
+
+
+@pytest.fixture
+def artwork(monkeypatch, tmp_path):
+    """Put something else, or nothing, where the approved file should be."""
+    approved = back_cover.ARTWORK["ksa"].read_bytes()
+    path = tmp_path / "ksa.pdf"
+    monkeypatch.setitem(back_cover.ARTWORK, "ksa", path)
     back_cover._CACHE.clear()
-    try:
-        assert page_total(catalogue(count=1)) == 2
-    finally:
-        back_cover._CACHE.clear()
-    assert "back cover" in capsys.readouterr().out
+
+    def put(change) -> None:
+        path.unlink(missing_ok=True)
+        if change is not None:
+            path.write_bytes(change(approved))
+
+    yield put
+    back_cover._CACHE.clear()
+
+
+BROKEN = {
+    "missing": (None, "is missing"),
+    "empty": (lambda pdf: b"", "is not the approved file"),
+    "not a PDF": (lambda pdf: b"%PDF-1.7 not really", "is not the approved file"),
+    "cut short": (lambda pdf: pdf[:-2000], "is not the approved file"),
+    "changed by one letter": (renamed, "is not the approved file"),
+}
+
+
+@pytest.mark.parametrize("what", BROKEN)
+def test_no_ksa_catalogue_is_made_without_the_approved_page(artwork, what):
+    """It used to come out complete-looking and one page short, with a line in
+    a log nobody reads. The admin is told, and told what to do about it."""
+    change, reason = BROKEN[what]
+    artwork(change)
+    with pytest.raises(cat.CatalogueError) as refused:
+        catalogue(count=1)
+    said = str(refused.value)
+    assert reason in said and "server/data/back-cover/ksa.pdf" in said
+    assert "UAE" in said and len(said) <= 160          # whole in the panel and in the audit
+
+
+def test_it_is_refused_before_a_single_picture_is_fetched(artwork):
+    artwork(None)
+    with pytest.raises(cat.CatalogueError):
+        cat.Document(market="ksa", title="T", count=500, stock_at=STOCK_AT, stock_is_known=True)
+
+
+def test_putting_the_file_back_is_all_it_takes(artwork):
+    artwork(None)
+    with pytest.raises(cat.CatalogueError):
+        catalogue(count=1)
+    artwork(lambda pdf: pdf)
+    assert page_total(catalogue(count=1)) == 3
+
+
+def test_a_page_that_cannot_be_placed_stops_the_catalogue_too(monkeypatch):
+    """The file is the approved one and drawing it fails all the same."""
+    def broken(*_):
+        raise ValueError("no")
+
+    monkeypatch.setattr(back_cover, "_Verbatim", broken)
+    with pytest.raises(Exception):
+        catalogue(count=1)
+
+
+def test_a_market_without_approved_artwork_is_not_held_up(artwork):
+    artwork(None)
+    assert page_total(catalogue(market="uae", count=1)) == 2
+
+
+def test_artwork_nobody_approved_is_not_used(monkeypatch):
+    """A file for a market is not enough: its fingerprint is written down when
+    the owner approves it."""
+    monkeypatch.setitem(back_cover.ARTWORK, "uae", back_cover.ARTWORK["ksa"])
+    with pytest.raises(cat.CatalogueError, match="not the approved file"):
+        catalogue(market="uae", count=1)

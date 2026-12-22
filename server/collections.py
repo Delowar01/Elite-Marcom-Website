@@ -152,6 +152,9 @@ _HREF_RE = re.compile(r"^(https://|http://|mailto:|tel:|/|#)[^\s\"'<>]{0,280}$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}$")
 
 
+_ITEM_ID_RE = re.compile(r"[\w-]{1,40}")
+
+
 def clean_value(field: dict, value) -> str:
     """One field, validated by type. Raises CollectionError with a sentence an
     admin can act on — never a stack trace and never a silently dropped edit."""
@@ -1231,6 +1234,20 @@ def all_rows() -> list[dict]:
         "SELECT collection, item_id, position, hidden, data, updated_at, updated_by "
         "FROM collection_items ORDER BY collection, position").fetchall()
     return [dict(r) for r in rows]
+
+
+def restored_row(row: dict) -> tuple | None:
+    """A list item out of a backup, or None when the panel could not have saved
+    it: (collection, item id, position, hidden, data)."""
+    name, item_id = row["collection"], row["item_id"]
+    if name not in SCHEMAS or not isinstance(item_id, str) or not _ITEM_ID_RE.fullmatch(item_id):
+        return None
+    try:
+        values = _clean_values(name, json.loads(row.get("data") or "{}"))
+    except (CollectionError, TypeError, ValueError, RecursionError):
+        return None
+    return (name, item_id, int(row.get("position") or 0), 1 if row.get("hidden") else 0,
+            json.dumps(values, ensure_ascii=False))
 
 
 def restore_rows(rows: list[dict]) -> None:

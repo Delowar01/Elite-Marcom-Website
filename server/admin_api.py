@@ -361,6 +361,36 @@ SETTINGS_KEYS = {
 SETTINGS_KEYS.update({f"social.{key}": str for key in blocks.SOCIAL_KEYS})
 
 
+def clean_setting(key: str, value):
+    """One setting as it is stored, or a `ValueError` an admin can act on. The
+    settings screen and a restored backup are held to the same rules."""
+    expected = SETTINGS_KEYS.get(key)
+    if expected is None or not isinstance(value, expected) or \
+            (expected is int and isinstance(value, bool)):
+        raise ValueError(f"Unknown or invalid setting: {key[:60]}")
+    if key == "analytics.ga4Id" and value and not re.match(r"^G-[A-Z0-9]{4,16}$", value):
+        raise ValueError("A GA4 measurement id looks like G-XXXXXXXXXX.")
+    if key == "analytics.retentionDays":
+        value = max(30, min(1000, value))
+    if key == "announce.link" and value and not re.match(r"^(https://|/|#|mailto:|tel:)", value):
+        raise ValueError("The announcement link must be a site path or an https:// address.")
+    if key.startswith("social.") and value and not blocks.SOCIAL_URL_RE.match(value):
+        raise ValueError("A social link must be a full https:// address, e.g. "
+                         "https://www.instagram.com/yourbrand.")
+    if key == "announce.style" and value not in ("brand", "quiet"):
+        raise ValueError("Unknown announcement style.")
+    if key in ("site.languages", "site.defaultLanguage"):
+        from .content import LANGS
+
+        if any(v not in LANGS for v in (value if isinstance(value, list) else [value])):
+            raise ValueError("The website is published in English and Arabic only.")
+    if key in ("announce.startsAt", "announce.endsAt"):
+        value = max(0, min(4102444800, value))
+    if isinstance(value, list):
+        return [str(v)[:200] for v in value][:20]
+    return value[:200] if isinstance(value, str) else value
+
+
 @router.get("/api/admin/settings")
 async def admin_settings(request: Request):
     require_perm(request, "settings.manage")
@@ -388,32 +418,10 @@ async def admin_settings_save(request: Request, body: SettingsBody,
     require_csrf(request, session, x_csrf)
     saved = []
     for key, value in body.values.items():
-        expected = SETTINGS_KEYS.get(key)
-        if expected is None or not isinstance(value, expected) or \
-                (expected is int and isinstance(value, bool)) or \
-                (expected is bool and not isinstance(value, bool)):
-            raise HTTPException(status_code=400, detail=f"Unknown or invalid setting: {key[:60]}")
-        if key == "analytics.ga4Id" and value and not re.match(r"^G-[A-Z0-9]{4,16}$", str(value)):
-            raise HTTPException(status_code=400,
-                                detail="A GA4 measurement id looks like G-XXXXXXXXXX.")
-        if key == "analytics.retentionDays":
-            value = max(30, min(1000, int(value)))
-        if key == "announce.link" and value and not re.match(r"^(https://|/|#|mailto:|tel:)", str(value)):
-            raise HTTPException(status_code=400,
-                                detail="The announcement link must be a site path or an https:// address.")
-        if key.startswith("social.") and value and not blocks.SOCIAL_URL_RE.match(str(value)):
-            raise HTTPException(
-                status_code=400,
-                detail="A social link must be a full https:// address, e.g. "
-                       "https://www.instagram.com/yourbrand.")
-        if key == "announce.style" and value not in ("brand", "quiet"):
-            raise HTTPException(status_code=400, detail="Unknown announcement style.")
-        if key in ("announce.startsAt", "announce.endsAt"):
-            value = max(0, min(4102444800, int(value)))
-        if isinstance(value, list):
-            value = [str(v)[:200] for v in value][:20]
-        elif isinstance(value, str):
-            value = value[:200]
+        try:
+            value = clean_setting(key, value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         aa.setting_set(key, value)
         saved.append(key)
     aa.audit(session, "settings.updated", "settings", {"keys": saved}, _ip_hash(request))
@@ -434,9 +442,10 @@ _LIST_FIELDS = ("fullName", "company", "email", "market", "enquiryType", "servic
 def _decrypt_payload(record: dict) -> dict:
     import json as _json
 
+    from . import jasani
     from . import storage as st
     try:
-        return _json.loads(st.decrypt(record["payload"]).decode())
+        return jasani.unname_request(_json.loads(st.decrypt(record["payload"]).decode()))
     except Exception:
         return {}
 
@@ -2778,22 +2787,88 @@ async def admin_operations(request: Request):
                       "insights": int(aa.setting_get("analytics.retentionDays",
                                                      analytics.RETENTION_DAYS_DEFAULT) or 0)},
         "languages": aa.setting_get("site.languages") or ["en"],
+        "backups": [_backup_view(m) for m in backup.made()],
     }
+
+
+def _backup_error(exc: Exception) -> HTTPException:
+    from . import backup
+
+    return HTTPException(status_code=409 if isinstance(exc, backup.BackupBusy) else 400,
+                         detail=str(exc))
+
+
+def _backup_name(info: dict, part: int) -> str:
+    from . import exports
+
+    several = f"-file-{part}-of-{info['parts']}" if info["parts"] > 1 else ""
+    return exports.export_filename("zip", info["createdAtHuman"][:10] + several, prefix="backup")
+
+
+def _backup_view(info: dict) -> dict:
+    """A backup that is waiting to be downloaded, as the panel shows it."""
+    return {"set": info["set"], "createdAt": info["createdAt"], "bytes": info["bytes"],
+            "missing": info["missing"], "refused": info["refused"],
+            "parts": [{"part": f["part"], "bytes": f["bytes"],
+                       "name": _backup_name(info, f["part"]),
+                       "url": f"/api/admin/backup/{info['set']}/{f['part']}"}
+                      for f in info["files"]]}
+
+
+def _backup_made(session, info: dict, request: Request) -> None:
+    aa.setting_set("backup.lastAt", int(time.time()))
+    aa.audit(session, "backup.created", "operations",
+             {k: info[k] for k in ("bytes", "parts", "mediaFiles", "missing", "refused")},
+             _ip_hash(request))
+
+
+@router.post("/api/admin/backup")
+async def admin_backup_create(request: Request, x_csrf: str | None = Header(default=None)):
+    """Make a backup, in as many files as it takes. It waits on the server for
+    its downloads, so a slow one is not lost with the request that asked: it is
+    on the Operations screen when it is ready."""
+    session = require_perm(request, "settings.manage")
+    require_csrf(request, session, x_csrf)
+    from . import backup
+
+    try:
+        info = await run_in_threadpool(backup.create_set)
+    except backup.BackupError as exc:
+        raise _backup_error(exc)
+    _backup_made(session, info, request)
+    return _backup_view(info)
 
 
 @router.get("/api/admin/backup")
 async def admin_backup_download(request: Request):
+    """The whole backup as one file, for as long as it fits in one."""
     session = require_perm(request, "settings.manage")
-    from . import backup, exports
+    from . import backup
 
-    blob, manifest = backup.create()
-    aa.setting_set("backup.lastAt", int(time.time()))
-    aa.audit(session, "backup.downloaded", "operations",
-             {"bytes": manifest["bytes"], "mediaFiles": manifest["mediaFiles"]}, _ip_hash(request))
-    name = exports.export_filename("zip", manifest["createdAtHuman"][:10], prefix="backup")
+    try:
+        blob, info = await run_in_threadpool(backup.create)
+    except backup.BackupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    _backup_made(session, info, request)
+    aa.audit(session, "backup.downloaded", "operations", {"part": 1, "parts": 1}, _ip_hash(request))
     return Response(content=blob, media_type="application/zip",
-                    headers={"Content-Disposition": f'attachment; filename="{name}"',
+                    headers={"Content-Disposition": f'attachment; filename="{_backup_name(info, 1)}"',
                              "Cache-Control": "no-store"})
+
+
+@router.get("/api/admin/backup/{name}/{part}")
+async def admin_backup_part(request: Request, name: str, part: int):
+    session = require_perm(request, "settings.manage")
+    from . import backup
+
+    path = backup.part_path(name, part)
+    info = next((m for m in backup.made() if m["set"] == name), None) if path else None
+    if info is None:
+        raise HTTPException(status_code=404, detail="That backup is no longer waiting. Make a new one.")
+    aa.audit(session, "backup.downloaded", "operations",
+             {"part": part, "parts": info["parts"]}, _ip_hash(request))
+    return FileResponse(path, media_type="application/zip", filename=_backup_name(info, part),
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/admin/backup/restore")
@@ -2815,7 +2890,11 @@ async def admin_backup_restore(request: Request, file: UploadFile = File(...),
     except backup.BackupError as exc:
         aa.audit(session, "backup.restore_refused", "operations",
                  {"reason": str(exc)}, _ip_hash(request))
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise _backup_error(exc)
+    if info.get("waiting"):
+        aa.audit(session, "backup.part_received", "operations",
+                 {"part": info["part"], "parts": info["parts"]}, _ip_hash(request))
+        return info
     aa.audit(session, "backup.restored", "operations",
              {"counts": info["counts"], "files": info["restoredFiles"],
               "refused": info["refused"]}, _ip_hash(request))

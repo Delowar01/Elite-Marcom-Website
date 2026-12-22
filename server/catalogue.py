@@ -1606,6 +1606,10 @@ class Document:
             raise CatalogueError("Select at least one product for the catalogue.")
         if count > MAX_ITEMS:
             raise CatalogueError(f"A catalogue holds at most {MAX_ITEMS} products.")
+        try:
+            back_cover.check(market)
+        except back_cover.ArtworkError as exc:
+            raise CatalogueError(str(exc))
         self.opts = {"description": True, "specs": True, "stock": True,
                      "stockDate": True, "code": True, "contents": False,
                      "market": market}
@@ -1660,8 +1664,9 @@ class Document:
         self.drawn += 1
 
     def finish(self) -> bytes:
-        # the approved closing page, for a market that has one; it takes no
-        # page number, so nothing the contents list or a footer says moves
+        # the approved closing page, for a market that has one (`check` has seen
+        # it already); it takes no page number, so nothing the contents list or
+        # a footer says moves
         back_cover.draw(self.c, self.market)
         self.c.save()
         pdf = self.buf.getvalue()

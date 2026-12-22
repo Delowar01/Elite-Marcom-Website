@@ -972,6 +972,37 @@ def _unname(p: dict) -> dict:
     return p
 
 
+def _unname_areas(areas: list[dict]) -> list[dict]:
+    """The same for printing areas and the methods offered on them, which come
+    from another of the supplier's interfaces and are not in the snapshot."""
+    for a in areas:
+        a["name"] = without_supplier_name(a.get("name") or "")
+        a["methods"] = [m for m in map(without_supplier_name, a.get("methods") or []) if m]
+    return areas
+
+
+def unname_request(payload: dict) -> dict:
+    """A stored request, in place, with what the supplier wrote cleaned.
+
+    A request keeps the product's name and the printing choice as they read on
+    the day it was sent. Those are the supplier's words. The code is an
+    identifier, and the message, the notes and the company are the customer's:
+    none of them is touched.
+    """
+    def clean(entry: object, *keys: str) -> None:
+        for key in keys if isinstance(entry, dict) else ():
+            if isinstance(entry.get(key), str):
+                entry[key] = without_supplier_name(entry[key])
+
+    clean(payload, "productName")
+    items = payload.get("items") if isinstance(payload, dict) else None
+    for item in items if isinstance(items, list) else ():
+        clean(item, "name")
+        if isinstance(item, dict):
+            clean(item.get("brandingPreference"), "area", "method")
+    return payload
+
+
 #: Which rules a stored snapshot's text has already been through. Reading one
 #: happens on every page view and once per catalogue page, so the work is done
 #: on the way in; a snapshot from before, or from older rules, is cleaned as
@@ -1057,6 +1088,17 @@ def hidden_ids(market: str) -> set[str]:
 
     return {r["product_id"] for r in aa._connect().execute(
         "SELECT product_id FROM jasani_hidden WHERE market=?", (market,))}
+
+
+def restored_hidden(row: dict) -> tuple | None:
+    """An item taken off the site by hand, out of a backup, or None when it
+    names no product: (market, product id, code, name)."""
+    texts = [row["market"], str(row["product_id"] or ""), row.get("code") or "", row.get("name") or ""]
+    if not all(isinstance(v, str) for v in texts):
+        raise TypeError("hidden item")
+    if texts[0] not in config.JASANI_HOSTS or not re.fullmatch(r"[\w.-]{1,40}", texts[1]):
+        return None
+    return texts[0], texts[1], texts[2][:80], texts[3][:200]
 
 
 def set_item_hidden(market: str, product_id: str, hidden: bool,
@@ -1964,7 +2006,9 @@ async def _fetch_image_bytes(url: str) -> bytes | None:
 # v2: manuals generated before the branding decoder fix have no area images in
 # them, so they must not be served from cache — the filename carries this, which
 # leaves other cached manuals and every unrelated runtime cache alone.
-GEN_MANUAL_VERSION = 2
+# v3: nor may one that was drawn while an area or a method still named the
+# supplier.
+GEN_MANUAL_VERSION = 3
 
 
 async def _generated_manual(market: str, product: dict) -> bytes | None:
@@ -2240,7 +2284,7 @@ async def get_branding_areas(market: str, product_id: str) -> list[dict]:
                 else:
                     a["image"] = None
                     a.pop("imageB64", None), a.pop("imageW", None), a.pop("imageH", None)
-            return stored["areas"]
+            return _unname_areas(stored["areas"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
     host = _host(market)
@@ -2279,6 +2323,7 @@ async def get_branding_areas(market: str, product_id: str) -> list[dict]:
         }
         if entry["name"] or entry["methods"] or entry["image"]:
             areas.append(entry)
+    _unname_areas(areas)
     with_images = sum(1 for a in areas if a["image"])
     print(f"[jasani] {market} branding {product_id}: {len(areas)} areas, "
           f"{with_images} with artwork, {dropped_images} unreadable", flush=True)

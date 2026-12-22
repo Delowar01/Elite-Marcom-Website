@@ -134,6 +134,41 @@ def ingest_library_image(data: bytes, orig_name: str, alt: str, by: str) -> dict
         return library_get(int(cur.lastrowid))
 
 
+_LIBRARY_NAME = re.compile(r"[0-9a-f]{16}\.webp")
+_GLB_NAME = re.compile(r"\d{1,12}-[\w-]{1,40}\.glb")
+
+
+def library_name_ok(name: object) -> bool:
+    """A name `ingest_library_image` gives a picture."""
+    return isinstance(name, str) and bool(_LIBRARY_NAME.fullmatch(name))
+
+
+def glb_name_ok(name: object) -> bool:
+    """A name `glb_upload` gives a model."""
+    return isinstance(name, str) and bool(_GLB_NAME.fullmatch(name))
+
+
+def is_what_it_says(name: str, head: bytes) -> bool:
+    """Do these first bytes belong in a file of this name? An SVG is text and
+    has a check of its own, `check_svg`."""
+    suffix = Path(name).suffix.lower()
+    if suffix == ".glb":
+        return head.startswith(b"glTF")
+    return _sniff(head) == {".webp": "webp", ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg"}.get(suffix, "")
+
+
+def restored_picture(row: dict) -> tuple | None:
+    """A library row out of a backup, or None when the uploader could not have
+    written it: (file, name, mime, bytes, width, height, alt)."""
+    sizes = [row["bytes"], row.get("width"), row.get("height")]
+    name, alt = row["name"], row.get("alt") or ""
+    if (not library_name_ok(row["file"]) or row["mime"] != "image/webp"
+            or any(type(n) is not int or n < 0 for n in sizes if n is not None) or sizes[0] is None
+            or not isinstance(name, str) or not isinstance(alt, str)):
+        return None
+    return (row["file"], name[:120], "image/webp", *sizes, alt[:300])
+
+
 def library_get(media_id: int) -> dict | None:
     from . import adminauth as aa
 
@@ -517,10 +552,8 @@ def theme_changed_at() -> int:
         return 0
 
 
-def save_brand_tokens(values: dict) -> dict:
-    from . import adminauth as aa
-
-    stored = aa.setting_get("brand.tokens") or {}
+def clean_brand_tokens(values: dict) -> dict:
+    """The colours and choices as they are stored. Raises MediaError."""
     clean: dict = {}
     for key in TOKEN_DEFS:
         v = str(values.get(key) or "").strip()
@@ -541,6 +574,15 @@ def save_brand_tokens(values: dict) -> dict:
     if theme not in THEME_CHOICES:
         raise MediaError("Default theme must be Follow the device, Dark or Light.")
     clean["theme"] = theme
+    return clean
+
+
+def save_brand_tokens(values: dict) -> dict:
+    from . import adminauth as aa
+
+    stored = aa.setting_get("brand.tokens") or {}
+    clean = clean_brand_tokens(values)
+    theme = clean["theme"]
     # Colours and motion reach the site through /theme-custom.css and are live
     # the moment they are saved. The theme is baked into the markup, so it is
     # an unpublished change to every page — remembered here so the Pages screen
@@ -673,9 +715,8 @@ def get_hero_config() -> dict:
     return {k: cfg[k] for k in HERO_RANGES if isinstance(cfg.get(k), (int, float))}
 
 
-def save_hero_config(values: dict) -> dict:
-    from . import adminauth as aa
-
+def clean_hero_config(values: dict) -> dict:
+    """The camera as it is stored. Raises MediaError."""
     clean = {}
     for key, (lo, hi) in HERO_RANGES.items():
         v = values.get(key)
@@ -688,5 +729,12 @@ def save_hero_config(values: dict) -> dict:
         if not lo <= f <= hi:
             raise MediaError(f"{key} must be between {lo} and {hi}.")
         clean[key] = round(f, 2)
+    return clean
+
+
+def save_hero_config(values: dict) -> dict:
+    from . import adminauth as aa
+
+    clean = clean_hero_config(values)
     aa.setting_set("hero.config", clean)
     return clean

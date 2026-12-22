@@ -89,9 +89,14 @@ documentation). Non-negotiable rules from it:
   `without_supplier_name`: a word from a short value and nothing else of it,
   the whole sentence from a description); a snapshot from older rules is
   cleaned as it is read, so raise `_TEXT_RULES` when the cleaning changes. A
-  share made earlier is cleaned as it is read. `tests/test_supplier_name.py` reads every surface. Still
-  supplier-hosted: the picture addresses, and a printing manual when the
-  supplier's own PDF is what we pass on.
+  share made earlier is cleaned as it is read, its title included, and so are
+  printing areas and methods (`_unname_areas`) and what the supplier wrote in
+  a stored request (`unname_request`: the product's name and the printing
+  choice, never the customer's own words). `tests/test_supplier_name.py` reads
+  every surface. **Left alone on purpose**: product codes; a PDF already made
+  for a share, which is frozen; and the supplier's own printing manual when it
+  is what we pass on. Neither document may be altered without the owner's
+  approval. Still supplier-hosted: the picture addresses.
 - **Internal-only supplier fields.** `blocked_qty` and `list_price` are
   captured but never ride on a product: the stock and price merges park them
   under `_INT_KEY`, and `_write_cache` — the single choke point that
@@ -691,10 +696,14 @@ documentation). Non-negotiable rules from it:
   (`server/back_cover.py`, `server/data/back-cover/ksa.pdf`).
   `Document.finish` adds it as the last page of every catalogue, downloaded or
   shared: vector, fonts and links as they are, pictures repacked without loss.
-  It has no page number and is not in the contents. A test pins the file's
-  hash and compares the page with the file pixel by pixel. **The artwork names
-  Saudi Arabia and a Saudi number, so a UAE catalogue has no back cover** until
-  UAE artwork is approved — then it is a file and one line in `ARTWORK`. Never
+  It has no page number and is not in the contents. A test compares the page
+  with the file pixel by pixel. **It is not optional**: `check` runs before a
+  catalogue is started, and a file that is missing or is not the approved one
+  to the last byte (`APPROVED` holds its SHA-256) stops the job with a message
+  saying what to put back. Never turn that into a warning — a catalogue one
+  page short looks finished. **The artwork names Saudi Arabia and a Saudi
+  number, so a UAE catalogue has no back cover** until UAE artwork is approved
+  — then it is a file, a line in `ARTWORK` and its hash in `APPROVED`. Never
   edit the numbers. It adds about 2.3 MB to a KSA catalogue, once, so the size
   table above is without it.
 
@@ -785,21 +794,28 @@ documentation). Non-negotiable rules from it:
     `immutable`, never a bare `max-age` on bearer-protected imagery; the page,
     the JSON and the PDF stay `no-store`.
   - **A client is holding the link, so a backup carries it.** The Operations
-    backup now includes every `catalogue_shares` row — history is a few
-    hundred bytes and worth keeping — plus, for the shares that are still
-    live, the frozen snapshot, the photographs they name (content-addressed,
-    so ten shares naming one picture store it once) and the optional PDF.
-    The raw token is not in the backup and is not needed: the client has it
-    and the database only ever stored its SHA-256, so a restore brings the
-    *same* link back. A revoked or lapsed share is carried as its row alone.
-    `BACKUP_ASSET_BUDGET` (30 MB) bounds the imagery so the zip still fits
-    `MAX_RESTORE_BYTES`, newest share first; one that does not fit keeps its
-    row and its snapshot so the link still opens with every word of the
-    catalogue, and the manifest says how many were trimmed. **A backup with
-    no `catalogueShares` key at all is one written before any of this, and
-    leaves the table alone** — that is not the same as a backup saying there
-    are none, and getting it wrong would have had an old backup quietly take
-    down every live client link.
+    backup includes every `catalogue_shares` row — history is a few hundred
+    bytes and worth keeping — plus, for the shares that are still live, the
+    frozen snapshot, the photographs they name (content-addressed, so ten
+    shares naming one picture store it once) and the optional PDF. The raw
+    token is not in the backup and is not needed: the client has it and the
+    database only ever stored its SHA-256, so a restore brings the *same* link
+    back. A revoked or lapsed share is carried as its row alone. Nothing is
+    trimmed to make a backup smaller: it becomes more files instead.
+    **A backup with no `catalogueShares` key at all is one written before any
+    of this, and leaves the table alone** — that is not the same as a backup
+    saying there are none, and getting it wrong would have had an old backup
+    quietly take down every live client link.
+  - **A document belongs to the share whose id it is named after**, and to no
+    other. `pdf_path` takes the id and the stored name together, and
+    everything goes through it: the download, a revocation, the backup, a
+    restore and the cleanup. A stored name is a string that can arrive in an
+    uploaded backup; believing it let one client's link hand out, and one
+    revocation delete, another client's document.
+  - **What a visitor may read is a list, not whatever is stored.** The public
+    routes send `SNAPSHOT_FIELDS`, `PRODUCT_FIELDS` and `SPEC_LABELS` and
+    nothing else, and the price check reads the record again on the way out. A
+    snapshot that fails either answers like a link that does not exist.
   - **Revoked means revoked**: the page, the data, the pictures and the
     document stop together, and the row stays so the history reads straight.
     An expired link says so (410) because that is something a client can ask
@@ -1219,21 +1235,45 @@ documentation). Non-negotiable rules from it:
   pinned in `requirements.txt`, so a deploy must reinstall requirements; CSV
   works without it and the template endpoint says so rather than failing
   opaquely.
-- Backups (Operations) carry content, design, settings, rentals and media —
-  never customer submissions, which stay encrypted with their own retention.
-  **A backup is an uploaded file, so nothing in it is trusted** — not a member
-  name and not a row. `_load` checks the size, the expanded size, the checksums
-  and the shape; `_plan_files` gives every member a place through `_under` (or
-  refuses it); `_plan_rows` builds every statement, leaving out a row its
-  readers could not use; and only then does `restore` change anything: every
-  table in one transaction, every file through `_Swap`, all of it or none of
-  it. Read a member through `_unpacked`, never `z.read`, which unpacks before
-  it looks at the size. A stored path is checked again
-  where it is *used* (`catalogue_share.pdf_path`, `media.override_name_ok`,
-  `content.page_slug_ok`), because a row can arrive by restore. A new store in
-  the backup needs all of this. What was refused is counted (`refused`), shown
-  in the panel and audited. The restore and inspect routes accept up to 80 MB,
-  from a signed-in admin only.
+- Backups (Operations) carry content, design, custom pages, vacancies,
+  settings, rentals, media and model versions, and shared catalogues — never
+  customer submissions, which stay encrypted with their own retention.
+  - **A backup this panel makes, this panel can restore.** One file may be
+    `MAX_RESTORE_BYTES` (80 MB), so a backup that does not fit is written as
+    several of at most `PART_BYTES` (72 MB); a file larger than a part is cut
+    into pieces. `create_set` reads its own work back and judges it with the
+    code a restore uses. Files are uploaded one at a time, in any order, and
+    nothing changes until the last is there. **Never leave something out to
+    make a backup fit.** The upload is multipart, so a proxy limit has to be
+    above 80 MB, not equal to it: `client_max_body_size 110m`.
+  - **Nothing in it is trusted** — not a member name and not a row. `_load`
+    checks the size, the expanded size, the checksums and the shape;
+    `_plan_files` gives every member a place through `_under` (or refuses it)
+    and looks at what the file really is; `_plan_rows` puts a row back only if
+    the panel could have saved it. **The rule for a row lives beside the
+    function that saves it** (`collections.restored_row`,
+    `jobs.restored_row`, `design.restored_doc`, `content.restored_page`,
+    `restored_text` and `restored_rental`, `media.restored_picture`,
+    `mailer.clean_setting`, `admin_api.clean_setting`,
+    `jasani.restored_hidden`), so the two cannot drift. Read a member through
+    `_unpacked`, never `z.read`, which unpacks before it looks at the size. A
+    stored path is checked again where it is *used*
+    (`catalogue_share.pdf_path`, `media.override_name_ok`,
+    `content.page_slug_ok`), because a row can arrive by restore. What was
+    refused is counted (`refused`), shown in the panel and audited.
+  - **Absent and empty are different answers.** No `rentals` key is a backup
+    from before the panel owned them and leaves the inventory alone; `[]` is an
+    inventory somebody emptied and empties it. The same holds for every list.
+  - **A restore is not atomic, and nothing may say it is.** It runs alone
+    (`server/maintenance.py`: a lock that holds between processes and that the
+    operating system drops when one dies), and saves in the panel answer 503
+    meanwhile. `_Swap` keeps every file it replaces and a journal; the
+    database commit decides. A restore that was cut off is undone, or
+    finished, when the server starts and once a minute after. For a moment
+    between the files and the commit a visitor can see a new picture on an old
+    page. Anything new that writes what a restore replaces, outside a
+    signed-in admin request, has to hold `maintenance.writing()`.
+  - A new store in the backup needs all of this.
 - Arabic publishes a full RTL edition under `/ar/` when `site.languages`
   includes `ar`; both editions are baked by the same publish action.
 - Workflow: develop on `claude/markdown-file-instructions-y9jr50`, push, and

@@ -213,6 +213,26 @@ def page_source(page: str) -> str:
                              cfg.get("description") or "")
 
 
+def _page_texts(label, title, description) -> tuple[str, str, str]:
+    label = re.sub(r"\s+", " ", str(label or "")).strip()[:60]
+    if not label:
+        raise ValueError("Give the page a name.")
+    title = re.sub(r"\s+", " ", str(title or "")).strip()[:200] or f"{label} — Elite Marcom"
+    return label, title, re.sub(r"\s+", " ", str(description or "")).strip()[:300]
+
+
+def restored_page(row: dict) -> tuple | None:
+    """A panel-made page out of a backup, or None when `page_create` could not
+    have made it: (slug, label, title, description, nav)."""
+    texts = (row["label"], row["title"], row.get("description") or "")
+    try:
+        if not page_slug_ok(row["slug"]) or _page_texts(*texts) != texts:
+            return None
+    except ValueError:
+        return None
+    return (row["slug"], *texts, 1 if row.get("nav", 1) else 0)
+
+
 def page_create(slug: str, label: str, title: str, description: str,
                 nav: bool, by: str) -> dict:
     from . import adminauth as aa
@@ -225,11 +245,7 @@ def page_create(slug: str, label: str, title: str, description: str,
         raise ValueError("That address is already used by the site.")
     if slug in _custom_slugs():
         raise ValueError("A page with that address already exists.")
-    label = re.sub(r"\s+", " ", str(label or "")).strip()[:60]
-    if not label:
-        raise ValueError("Give the page a name.")
-    title = re.sub(r"\s+", " ", str(title or "")).strip()[:200] or f"{label} — Elite Marcom"
-    description = re.sub(r"\s+", " ", str(description or "")).strip()[:300]
+    label, title, description = _page_texts(label, title, description)
     with aa._lock:
         conn = aa._connect()
         conn.execute("INSERT INTO custom_pages (slug, label, title, description, nav, "
@@ -394,6 +410,28 @@ def set_values(page: str, values: dict, lang: str, by: str) -> list[str]:
             saved.append(key)
         conn.commit()
     return saved
+
+
+_STORED_PAGE_RE = re.compile(r"_global|[a-z][a-z0-9-]{0,60}")
+_STORED_KEY_RE = re.compile(r"[A-Za-z][\w.-]{0,79}")
+
+
+def stored_page_ok(page: object) -> bool:
+    """A name texts and designs are stored under: a page, or all of them."""
+    return isinstance(page, str) and bool(_STORED_PAGE_RE.fullmatch(page))
+
+
+def restored_text(row: dict) -> tuple | None:
+    """A text out of a backup, or None when `set_values` could not have stored
+    it: (page, key, lang, value). A key the design no longer has is kept: it
+    is what the panel saved, and publishing passes over it."""
+    page, key, lang, value = (row[k] for k in ("page", "key", "lang", "value"))
+    if not all(isinstance(v, str) for v in (page, key, lang, value)):
+        raise TypeError("content")
+    if (lang not in LANGS or len(value) > 4000 or not stored_page_ok(page)
+            or not _STORED_KEY_RE.fullmatch(key)):
+        return None
+    return page, key, lang, clean_stored(key, value)
 
 
 def _all_content_rows() -> list[dict]:
@@ -895,18 +933,25 @@ def rentals_load() -> tuple[list[dict], str]:
     return [], "default"
 
 
-def rental_ok(item: dict) -> bool:
-    """Has this the shape the pages read? For an item that is already stored
-    somewhere — one that is typed or imported goes through `_clean_rental`."""
+def restored_rental(item: dict) -> tuple[dict | None, bool]:
+    """An inventory item out of a backup, as the panel would have saved it, and
+    whether that is all of what the backup held. None when it is not an item."""
     def texts(value) -> bool:
         return value is None or (isinstance(value, list)
                                  and all(isinstance(v, str) for v in value))
 
-    return (bool(_SLUG_RE.fullmatch(str(item.get("id") or "")))
+    if not (bool(_SLUG_RE.fullmatch(str(item.get("id") or "")))
             and all(isinstance(item.get(k), str) and item[k] for k in ("name", "category"))
             and all(isinstance(item.get(k) or "", str) for k in ("code", "image", "description"))
             and all(texts(item.get(k)) for k in ("images", "tags", "specs"))
-            and isinstance(item.get("stockByMarket") or {}, dict))
+            and isinstance(item.get("stockByMarket") or {}, dict)):
+        return None, False
+    try:
+        clean = _clean_rental(item)
+    except (OverflowError, ValueError):
+        return None, False
+    # a field a newer or older panel did not have is not a field that was lost
+    return clean, all(clean[k] == v for k, v in item.items() if k in clean and v)
 
 
 def _clean_rental(item: dict) -> dict:

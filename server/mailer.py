@@ -218,33 +218,69 @@ def _valid_email(value: str) -> bool:
     return bool(_EMAIL_RE.match((value or "").strip()))
 
 
+def _clean_general(field: str, value) -> str:
+    value = re.sub(r"[\r\n\t]", " ", str(value or "")).strip()[:300]
+    if field in ("fromEmail", "replyTo", "contactEmail"):
+        if not _valid_email(value):
+            raise MailError(f"Please provide a valid email address for {field}.")
+        if field == "fromEmail":
+            domain = value.split("@")[1].lower()
+            if domain not in allowed_sender_domains():
+                raise MailError(
+                    "The sender address must use a domain verified with Resend: "
+                    + ", ".join(allowed_sender_domains()))
+    if field == "websiteUrl":
+        if not re.match(r"^https://[\w.-]{3,120}(/[\w./-]*)?$", value):
+            raise MailError("The website address must start with https://")
+        value = value.rstrip("/")
+    if field == "fromName" and not value:
+        raise MailError("The sender name cannot be empty.")
+    return value
+
+
+def clean_setting(name: str, value):
+    """`email.<name>` as it is stored, or a MailError. The email screen saves
+    through the same two functions; this is how a restored backup reaches them."""
+    if name in GENERAL_FIELDS and isinstance(value, str):
+        return _clean_general(name, value)
+    _, form_key, field = [*name.split("."), "", ""][:3]
+    if name == f"form.{form_key}.{field}" and form_key in FORMS and field in FORM_FIELDS \
+            and isinstance(value, bool if field in ("internalOn", "customerOn") else str):
+        return _clean_form_field(form_key, field, value)
+    raise MailError("Unknown email setting.")
+
+
 def save_general(values: dict) -> dict:
     from . import adminauth as aa
 
-    clean = {}
-    for field in GENERAL_FIELDS:
-        if field not in values:
-            continue
-        value = re.sub(r"[\r\n\t]", " ", str(values[field] or "")).strip()[:300]
-        if field in ("fromEmail", "replyTo", "contactEmail"):
-            if not _valid_email(value):
-                raise MailError(f"Please provide a valid email address for {field}.")
-            if field == "fromEmail":
-                domain = value.split("@")[1].lower()
-                if domain not in allowed_sender_domains():
-                    raise MailError(
-                        "The sender address must use a domain verified with Resend: "
-                        + ", ".join(allowed_sender_domains()))
-        if field == "websiteUrl":
-            if not re.match(r"^https://[\w.-]{3,120}(/[\w./-]*)?$", value):
-                raise MailError("The website address must start with https://")
-            value = value.rstrip("/")
-        if field == "fromName" and not value:
-            raise MailError("The sender name cannot be empty.")
-        clean[field] = value
+    clean = {field: _clean_general(field, values[field])
+             for field in GENERAL_FIELDS if field in values}
     for field, value in clean.items():
         aa.setting_set(f"email.{field}", value)
     return general_settings()
+
+
+def _clean_form_field(form_key: str, field: str, value):
+    if field in ("internalOn", "customerOn"):
+        return bool(value)
+    text = str(value or "")
+    if field == "recipient":
+        text = text.strip()
+        if not _valid_email(text):
+            raise MailError("Please provide a valid internal recipient address.")
+    elif field == "buttonUrl":
+        text = text.strip()
+        if text and not re.match(r"^(https://|mailto:|tel:)", text):
+            raise MailError("The button link must be an https:// address.")
+        text = text[:300]
+    elif field in ("internalSubject", "customerSubject"):
+        text = re.sub(r"[\r\n]", " ", text).strip()[:200]
+        if not text:
+            raise MailError("Subjects cannot be empty.")
+    else:
+        text = text.replace("\r\n", "\n")[:4000]
+    _check_variables(text, form_key)
+    return text
 
 
 def save_form(form_key: str, values: dict) -> dict:
@@ -253,30 +289,9 @@ def save_form(form_key: str, values: dict) -> dict:
     if form_key not in FORMS:
         raise MailError("Unknown form.")
     for field in FORM_FIELDS:
-        if field not in values:
-            continue
-        value = values[field]
-        if field in ("internalOn", "customerOn"):
-            aa.setting_set(f"email.form.{form_key}.{field}", bool(value))
-            continue
-        text = str(value or "")
-        if field == "recipient":
-            text = text.strip()
-            if not _valid_email(text):
-                raise MailError("Please provide a valid internal recipient address.")
-        elif field == "buttonUrl":
-            text = text.strip()
-            if text and not re.match(r"^(https://|mailto:|tel:)", text):
-                raise MailError("The button link must be an https:// address.")
-            text = text[:300]
-        elif field in ("internalSubject", "customerSubject"):
-            text = re.sub(r"[\r\n]", " ", text).strip()[:200]
-            if not text:
-                raise MailError("Subjects cannot be empty.")
-        else:
-            text = text.replace("\r\n", "\n")[:4000]
-        _check_variables(text, form_key)
-        aa.setting_set(f"email.form.{form_key}.{field}", text)
+        if field in values:
+            aa.setting_set(f"email.form.{form_key}.{field}",
+                           _clean_form_field(form_key, field, values[field]))
     return form_settings(form_key)
 
 
@@ -787,13 +802,13 @@ def retry_failed(reference: str = "", job_id: int = 0) -> int:
 def _load_submission(reference: str) -> tuple[dict, tuple[bytes, str] | None]:
     """Read the stored submission at send time — no second copy of personal
     data is kept in the queue, and the CV never leaves the encrypted store."""
-    from . import storage
+    from . import jasani, storage
 
     record = storage.get_record(reference)
     if record is None:
         raise MailError("The submission is no longer available.")
     try:
-        payload = json.loads(storage.decrypt(record["payload"]).decode())
+        payload = jasani.unname_request(json.loads(storage.decrypt(record["payload"]).decode()))
     except Exception:
         raise MailError("The submission could not be read.")
     attachment = None

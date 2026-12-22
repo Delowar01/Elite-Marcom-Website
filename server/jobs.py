@@ -468,6 +468,32 @@ def _clean(values: dict, existing: dict | None) -> dict:
     return data
 
 
+_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
+
+
+def slug_ok(slug: object) -> bool:
+    return isinstance(slug, str) and bool(_SLUG_RE.fullmatch(slug)) and slug not in _RESERVED_SLUGS
+
+
+def restored_row(row: dict) -> tuple | None:
+    """A vacancy out of a backup, or None when this module could not have
+    saved it: (id, slug, status, data, order, created, updated, published)."""
+    if (not isinstance(row["id"], str) or not _ID_RE.fullmatch(row["id"])
+            or not slug_ok(row["slug"]) or row["status"] not in STATUSES):
+        return None
+    try:
+        stored = json.loads(row["data"])
+        if stored.get("poster") and not stored.get("featuredImage"):
+            stored["featuredImage"] = stored["poster"]
+        data = _clean(stored, None)
+    except (JobError, AttributeError, TypeError, ValueError, RecursionError):
+        return None
+    return (row["id"], row["slug"], row["status"], json.dumps(data, ensure_ascii=False),
+            int(row.get("sort_order") or 0), int(row.get("created_at") or 0),
+            int(row.get("updated_at") or 0),
+            int(row["published_at"]) if row.get("published_at") else None)
+
+
 def _slug_free(slug: str, job_id: str | None) -> bool:
     conn = _conn()
     taken = conn.execute("SELECT id FROM job_posts WHERE slug=?", (slug,)).fetchone()

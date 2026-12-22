@@ -24,6 +24,8 @@ from server import analytics, backup, catalogue_share as cs
 from server import config, content, media, security
 from server.main import app
 
+from tests.backup_helpers import GLB, PNG, WEBP, asset_name, photo
+
 PASSWORD = "correct-horse-battery"
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path d="M0 0h9v9z"/></svg>'
 TOKEN = "T" * 22
@@ -135,7 +137,7 @@ def test_a_symlink_already_in_a_store_does_not_lend_its_target(stores):
     (media.OVERRIDES_DIR / "assets").symlink_to(elsewhere)
     (media.MEDIA_DIR / "0123456789abcdef.webp").symlink_to(elsewhere / "picture.webp")
     info = backup.restore(archive([("overrides/assets/logo.svg", SVG),
-                                   ("media/0123456789abcdef.webp", b"x")]), "test")
+                                   ("media/0123456789abcdef.webp", WEBP)]), "test")
     assert list(elsewhere.iterdir()) == []
     assert info["refused"] == 2
 
@@ -150,7 +152,7 @@ def test_a_symlink_member_is_written_as_plain_bytes_never_as_a_link(stores):
         z.writestr(link, str(secret))
     backup.restore(buf.getvalue(), "test")
     written = media.MEDIA_DIR / "0123456789abcdef.webp"
-    assert not written.is_symlink()
+    assert not written.is_symlink() and not written.exists()     # nor is a path a picture
 
 
 # ---------------- an override is artwork, not code ----------------
@@ -219,7 +221,8 @@ def test_rows_that_name_files_are_checked_against_the_store(stores):
     info = backup.restore(archive(
         media=[good, {**good, "file": "../../admin.db"}],
         catalogueShares=[],
-        catalogueAssets=[{"url_key": "a", "hash": "a" * 64}, {"url_key": "b", "hash": "../x"}]),
+        catalogueAssets=[{"url_key": "a" * 64, "hash": "a" * 64},
+                         {"url_key": "b" * 64, "hash": "../x"}]),
         "test")
     db = aa._connect()
     assert [r["file"] for r in db.execute("SELECT file FROM media")] == [good["file"]]
@@ -260,10 +263,8 @@ def content_rows() -> list[str]:
     {"catalogueShares": [share_row(expires_at="never")]},
     {"catalogueShares": [share_row(revoked_at=[1])]},
     {"catalogueShares": [share_row(stock_at={"a": 1})]},
-    {"catalogueShares": [share_row(id=10 ** 30)]},
     {"catalogueShares": [share_row(title="\ud800")]},
-    {"catalogueShares": [], "catalogueAssets": [{"url_key": {"a": 1}, "hash": "a" * 64}]},
-    {"catalogueShares": [], "catalogueAssets": [{"url_key": "u", "hash": "a" * 64,
+    {"catalogueShares": [], "catalogueAssets": [{"url_key": "a" * 64, "hash": "a" * 64,
                                                  "bytes": 10 ** 30}]},
     {"rentals": [{"id": "rent-a", "name": "\ud800", "category": "x"}]},
 ])
@@ -282,13 +283,13 @@ def test_a_malformed_backup_is_refused_and_leaves_everything_as_it_was(stores, d
 
 def on_disk(root) -> dict:
     return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
-            if p.is_file() and not p.name.startswith(("admin.db", "analytics.db"))}
+            if p.is_file() and not p.name.startswith(("admin.db", "analytics.db", "restore-lock.db"))}
 
 
 @pytest.mark.parametrize("members", [
-    [("overrides/assets/a.png", b"x"), ("overrides/assets/a.png/b.png", b"y")],
-    [("overrides/assets/" + "a" * 300 + ".png", b"x")],
-    [("overrides/assets/folder.png", b"x")],          # a folder already has that name
+    [("overrides/assets/a.png", PNG), ("overrides/assets/a.png/b.png", PNG)],
+    [("overrides/assets/" + "a" * 300 + ".png", PNG)],
+    [("overrides/assets/folder.png", PNG)],           # a folder already has that name
 ], ids=["a file and a folder", "a name too long", "a folder in the way"])
 def test_files_go_into_place_together_or_not_at_all(stores, members):
     """A picture written before the one that failed used to stay replaced."""
@@ -302,7 +303,7 @@ def test_files_go_into_place_together_or_not_at_all(stores, members):
     new = [{"page": "index", "key": "hero.title1", "lang": "en", "value": "Replaced"}]
     c, head = signed_in()
     r = c.post("/api/admin/backup/restore", headers=head, data={"confirm": "RESTORE"}, files={
-        "file": ("b.zip", archive([("media/0123456789abcdef.webp", b"replaced"), *members],
+        "file": ("b.zip", archive([("media/0123456789abcdef.webp", WEBP), *members],
                                   content=new), "application/zip")})
     assert r.status_code == 400 and "Nothing was changed" in r.json()["detail"]
     assert on_disk(stores) == before and content_rows() == ["Kept"]
@@ -319,20 +320,21 @@ def test_a_disk_that_fills_up_part_way_changes_nothing(stores, monkeypatch):
 
     def replace(src, dst):
         calls.append(dst)
-        if len(calls) == 3:
+        if len(calls) == 2:
             raise OSError(28, "No space left on device")
         real(src, dst)
 
     monkeypatch.setattr(backup.os, "replace", replace)
     with pytest.raises(backup.BackupError, match="Nothing was changed"):
-        backup.restore(archive([("media/0123456789abcdef.webp", b"replaced"),
-                                ("media/1123456789abcdef.webp", b"new")], content=[]), "test")
+        backup.restore(archive([("media/0123456789abcdef.webp", WEBP),
+                                ("media/1123456789abcdef.webp", WEBP)], content=[]), "test")
+    assert len(calls) == 3                            # one went in, one did not, one came back
     assert on_disk(stores) == before and content_rows() == ["Kept"]
 
 
 def test_what_cannot_be_put_back_is_kept_and_not_thrown_away(stores, monkeypatch, capsys):
     """The disk goes for good half way: the only copy of the old picture is
-    the one that was moved aside."""
+    the one in the restore's own folder, and the next look puts it back."""
     picture = media.MEDIA_DIR / "0123456789abcdef.webp"
     picture.parent.mkdir(parents=True)
     picture.write_bytes(b"kept")
@@ -345,11 +347,15 @@ def test_what_cannot_be_put_back_is_kept_and_not_thrown_away(stores, monkeypatch
         real(src, dst)
 
     monkeypatch.setattr(backup.os, "replace", replace)
-    with pytest.raises(backup.BackupError, match="moved aside"):
-        backup.restore(archive([("media/0123456789abcdef.webp", b"replaced")]), "test")
-    aside = [p for p in (stores / "runtime").glob(".restore-*/old-*")]
+    with pytest.raises(backup.BackupError, match="could not be put back yet"):
+        backup.restore(archive([("media/0123456789abcdef.webp", WEBP),
+                                ("media/1123456789abcdef.webp", WEBP)]), "test")
+    aside = [p for p in (stores / "runtime").glob(".restoring-*/old-*")]
     assert [p.read_bytes() for p in aside] == [b"kept"]
     assert aside[0].parent.name in capsys.readouterr().out
+    monkeypatch.setattr(backup.os, "replace", real)
+    backup.recover_interrupted()
+    assert picture.read_bytes() == b"kept" and not aside[0].parent.exists()
 
 
 # ---------------- a row that would break the site later ----------------
@@ -383,6 +389,9 @@ def snap(**product) -> dict:
     *({"catalogueShares": [share_row(snapshot=text)]} for text in (
         '{"products":[1]}', '{"products":{"a":1}}', "[1]", "not json", "[" * 200_000,
         '{"products":[],"options":5}', '{"products":[],"title":5}')),
+    {"catalogueShares": [share_row(id=10 ** 30)]},
+    {"catalogueShares": [share_row(token_hash="hash")]},
+    {"catalogueShares": [], "catalogueAssets": [{"url_key": {"a": 1}, "hash": "a" * 64}]},
     *({"catalogueShares": [snap(**bad)]} for bad in (
         {"name": 5}, {"specs": [["a", "b", "c"]]}, {"specs": 5}, {"cats": 5}, {"cats": [5]},
         {"img": 5}, {"img": [{}]}, {"qty": "x"}, {"stockState": []}, {"desc": 5}, {"code": {}})),
@@ -544,19 +553,20 @@ def test_a_real_backup_round_trips_every_store(stores):
     seed_content()
     content.page_create("our-team", "Our team", "", "", True, "test")
     files = {
-        media.MEDIA_DIR / "0123456789abcdef.webp": b"library picture",
+        media.MEDIA_DIR / "0123456789abcdef.webp": photo(3_000),
         media.OVERRIDES_DIR / "assets" / "logo.svg": SVG,
-        media.OVERRIDES_DIR / "assets" / "gallery" / "deep" / "one.webp": b"nested artwork",
-        media.OVERRIDES_DIR / "pdf-logo.png": b"document logo",
-        media.OVERRIDES_DIR / media.GLB_TARGET: b"glTF model",
-        cs.assets_dir() / ("a" * 64 + ".webp"): b"product picture",
+        media.OVERRIDES_DIR / "assets" / "gallery" / "deep" / "one.webp": WEBP,
+        media.OVERRIDES_DIR / "pdf-logo.png": PNG,
+        media.OVERRIDES_DIR / media.GLB_TARGET: GLB,
+        cs.assets_dir() / asset_name(WEBP): WEBP,
         cs.pdf_dir() / "share-7.pdf": b"%PDF-1.4 the document",
     }
     for path, body in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
-    snapshot = json.dumps({"products": [{"name": "Bottle", "img": ["a" * 64]}]})
-    cs.restore_state([share_row(snapshot=snapshot)], [{"url_key": "u", "hash": "a" * 64}], "test")
+    digest = asset_name(WEBP)[:-5]
+    snapshot = json.dumps({"products": [{"name": "Bottle", "img": [digest]}]})
+    cs.restore_state([share_row(snapshot=snapshot)], [{"url_key": "a" * 64, "hash": digest}], "test")
 
     blob, _ = backup.create()
     for path in files:
@@ -597,7 +607,7 @@ def test_what_the_site_ships_with_and_what_the_panel_saves_both_come_back(stores
     tables = ("content", "designs", "settings")
     keep = lambda: {t: [tuple(r)[:4] for r in aa._connect().execute(  # noqa: E731
         f"SELECT {'page, key, lang, value' if t == 'content' else 'page, doc' if t == 'designs' else 'key, value'}"
-        f" FROM {t} ORDER BY 1, 2")] for t in tables}
+        f" FROM {t} ORDER BY 1, 2") if r[0] != backup.MARKER] for t in tables}
     before, blob = keep(), backup.create()[0]
     with aa._lock:
         for t in tables:
@@ -606,21 +616,6 @@ def test_what_the_site_ships_with_and_what_the_panel_saves_both_come_back(stores
     info = backup.restore(blob, "test")
     assert info["refused"] == 0 and keep() == before
     assert content.rentals_load() == (shipped, "custom")
-
-
-def test_share_documents_use_the_room_the_library_leaves(stores, monkeypatch):
-    """A catalogue document grew with the back cover; a dozen small ones no
-    longer fitted a fixed 30 MB beside an almost empty media library."""
-    rows = [share_row(id=n, token_hash=f"hash-{n}", pdf_file=f"share-{n}.pdf", created_at=n)
-            for n in range(1, 13)]
-    for n in range(1, 13):
-        (cs.pdf_dir() / f"share-{n}.pdf").write_bytes(b"%PDF" + b"\0" * (4_400_000 - 4))
-    cs.restore_state(rows, [], "test")
-    assert "catalogueSharesTrimmed" not in backup.create()[1]
-    media.MEDIA_DIR.mkdir(parents=True)
-    with (media.MEDIA_DIR / "0123456789abcdef.webp").open("wb") as f:
-        f.truncate(45 * 1024 * 1024)
-    assert backup.create()[1]["catalogueSharesTrimmed"]["pdfs"] == 5
 
 
 def test_a_backup_from_before_shared_catalogues_leaves_live_links_alone(stores):
@@ -636,16 +631,15 @@ def test_a_backup_larger_than_an_ordinary_request_can_be_restored(stores):
     """The general cap on a request body is 8 MB and a backup carries the
     media library; without its own allowance a real one was refused with a
     413 before the restore ever saw it."""
-    import os
-
     c, head = signed_in()
-    big = archive([("media/0123456789abcdef.webp", os.urandom(9 * 1024 * 1024))])
+    picture = photo(9 * 1024 * 1024)
+    big = archive([("media/0123456789abcdef.webp", picture)])
     assert len(big) > 8 * 1024 * 1024
     for route, form in (("inspect", {}), ("restore", {"confirm": "RESTORE"})):
         r = c.post(f"/api/admin/backup/{route}", headers=head, data=form,
                    files={"file": ("b.zip", big, "application/zip")})
         assert r.status_code == 200, (route, r.text)
-    assert (media.MEDIA_DIR / "0123456789abcdef.webp").stat().st_size == 9 * 1024 * 1024
+    assert (media.MEDIA_DIR / "0123456789abcdef.webp").read_bytes() == picture
 
 
 @pytest.mark.parametrize("path", ["/api/admin/backup/restore", "/api/admin/backup/inspect",

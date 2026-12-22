@@ -17,16 +17,20 @@ and gives a Saudi telephone number, so it closes a KSA catalogue and nothing
 else. A UAE catalogue has no back cover until there is approved UAE artwork:
 closing one on a Saudi page would tell a client the wrong country, and an
 adapted page would be a contact detail nobody approved. Adding one is a file
-here and a line in `ARTWORK`.
+here, its line in `ARTWORK` and its fingerprint in `APPROVED`.
+
+**Where there is one, it is not optional.** A file that is missing, or is not
+the approved one to the last byte, stops the catalogue before any of it is
+made (`check`), with a message the administrator can act on. A document that
+came out one page short would look finished to everybody, the client included.
 
 The reader below understands the plain PDF these files are — a classic
 cross-reference table, one page, no object streams — and nothing more.
-Anything else raises, the catalogue is produced without the page, and the log
-says so: a client's document is worth more than its last page.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import pathlib
 import re
@@ -35,16 +39,24 @@ import zlib
 
 from reportlab.pdfbase.pdfdoc import PDFObject, PDFObjectReference, xObjectName
 
+from . import config
+
 _DIR = pathlib.Path(__file__).parent / "data" / "back-cover"
 
 #: market -> the approved artwork for it
 ARTWORK = {"ksa": _DIR / "ksa.pdf"}
+#: and the SHA-256 of the file the owner approved
+APPROVED = {"ksa": "933435c5e711323f64666f874d634b78360f4b06c95b961c02fbcd1f2858ef6d"}
 
 _REF = re.compile(rb"\b(\d+) 0 R\b")
 _FORM = "EliteMarcomBackCover"
 
 _CACHE: dict[str, dict] = {}
 _lock = threading.Lock()
+
+
+class ArtworkError(Exception):
+    """The approved page cannot be used. Says what to do about it."""
 
 
 class _Verbatim(PDFObject):
@@ -133,11 +145,15 @@ def _repack(head: bytes, stream: bytes) -> tuple[bytes, bytes]:
 
 
 def _load(market: str) -> dict:
-    """The page, ready to be written into a document. Read once per process."""
+    """The page, ready to be written into a document. Read once per process;
+    a failure is not remembered, so putting the file back is enough."""
     with _lock:
         if market in _CACHE:
             return _CACHE[market]
-        objects = _objects(ARTWORK[market].read_bytes())
+        artwork = ARTWORK[market].read_bytes()
+        if hashlib.sha256(artwork).hexdigest() != APPROVED.get(market):
+            raise ValueError("not the approved file")
+        objects = _objects(artwork)
         pages = [h for h, _ in objects.values() if re.search(rb"/Type /Page\b", h)]
         if len(pages) != 1 or b"/Rotate 90" in pages[0]:
             raise ValueError("a back cover is one upright page")
@@ -173,18 +189,33 @@ def _load(market: str) -> dict:
         return _CACHE[market]
 
 
+def check(market: str) -> None:
+    """Raise `ArtworkError` when this market's closing page is not there to be
+    used. Asked before a catalogue is started, not after an hour of pictures."""
+    if market not in ARTWORK:
+        return
+    try:
+        _load(market)
+    except Exception as exc:
+        print(f"[catalogue] {market}: no approved back cover, so no catalogue "
+              f"({exc.__class__.__name__}: {exc})", flush=True)
+        what = "is missing" if isinstance(exc, FileNotFoundError) else (
+            "cannot be read" if isinstance(exc, OSError) else "is not the approved file")
+        others = " and ".join(m.upper() for m in config.JASANI_HOSTS if m not in ARTWORK)
+        raise ArtworkError(
+            f"The {market.upper()} back cover {what}, so nothing was made. Put "
+            f"server/data/back-cover/{market}.pdf back from the release"
+            + (f" ({others} is not affected)." if others else "."))
+
+
 # ---------------- putting it at the end ----------------
 
 def draw(c, market: str) -> bool:
-    """Add the market's closing page to an open canvas. False when it has none."""
+    """Add the market's closing page to an open canvas. False when it has none;
+    raises when it has one that cannot be drawn."""
     if market not in ARTWORK:
         return False
-    try:
-        page = _load(market)
-    except Exception as exc:
-        print(f"[catalogue] {market}: the approved back cover could not be read and was "
-              f"left out ({exc.__class__.__name__}: {exc})", flush=True)
-        return False
+    page = _load(market)
     names = {number: f"{_FORM}.{number}" for number in page["objects"]}
     for number, (head, stream) in page["objects"].items():
         c._doc.Reference(_Verbatim(head, stream, names), names[number])

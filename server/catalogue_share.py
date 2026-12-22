@@ -45,7 +45,7 @@ import secrets
 import time
 
 from . import catalogue as cat
-from . import config
+from . import config, maintenance
 from .security import inside
 
 #: 16 bytes of `secrets` — 128 bits, URL-safe, 22 characters.
@@ -130,17 +130,24 @@ def asset_path(name: str):
     return path if path.exists() and inside(assets_dir(), path) else None
 
 
+def pdf_name(share_id) -> str:
+    """The one name a share's document can have. The number in it is the
+    share's, which is what ties a document to a link."""
+    return f"share-{int(share_id)}.pdf"
+
+
 def pdf_path(row):
-    """A share's own document, or None if the row does not name one.
+    """A share's **own** document, or None if the row does not name it.
 
     The name comes out of the database, and a row can arrive in a restored
-    backup, so it is held to the shape this module writes before it is ever
-    joined to a directory: this path is read back on a public address and
-    unlinked when a share is revoked.
+    backup, so a name that is merely well formed proves nothing: it could be
+    another client's. This path is read on a public address, carried by a
+    backup, and unlinked when a share is revoked or lapses, and every one of
+    those goes through here.
     """
-    name = str(row["pdf_file"] or "")
+    name = pdf_name(row["id"])
     path = pdf_dir() / name
-    return path if pdf_name_ok(name) and inside(pdf_dir(), path) else None
+    return path if row["pdf_file"] == name and inside(pdf_dir(), path) else None
 
 
 # ---------------- tokens ----------------
@@ -211,6 +218,7 @@ def store_asset(encoded: bytes) -> str:
     digest = hashlib.sha256(encoded).hexdigest()
     path = assets_dir() / f"{digest}.webp"
     if path.exists():
+        _touch_file(path)
         return digest
     tmp = path.with_name(f"{digest}.{os.getpid():x}-{secrets.token_hex(8)}.part")
     try:
@@ -224,6 +232,16 @@ def store_asset(encoded: bytes) -> str:
             except OSError:
                 pass
     return digest
+
+
+def _touch_file(path) -> None:
+    """Say on the file itself that a build has just named it. The index row
+    says so too, but a restore replaces that table under a build that is still
+    running, and the sweep would then take the pictures it has gathered."""
+    try:
+        os.utime(path)
+    except OSError:
+        pass
 
 
 def _url_key(url: str) -> str:
@@ -250,8 +268,10 @@ def _asset_for_url(url: str) -> tuple[str | None, bool]:
     row = aa._connect().execute(
         "SELECT hash, fetched_at FROM catalogue_assets WHERE url_key=?",
         (key,)).fetchone()
-    if not row or not (assets_dir() / f"{row['hash']}.webp").exists():
+    path = assets_dir() / f"{row['hash']}.webp" if row else None
+    if path is None or not path.exists():
         return None, False
+    _touch_file(path)
     _touch_url(key)
     fresh = (time.time() - (row["fetched_at"] or 0)) < SOURCE_TTL_S
     return row["hash"], fresh
@@ -351,7 +371,18 @@ def snapshot_product(dto: dict, images: list[str], options: dict) -> dict:
     return out
 
 
-_PRICE_SCAN_KEYS = ("name", "code", "desc")
+#: Everything a snapshot may hold, and so everything a visitor can be sent.
+#: An allowlist, not a list of what to remove: a row can arrive in a restored
+#: backup, and a field nobody thought of is exactly the one that would leak.
+#: `_insert` writes the first, `snapshot_product` the second, and a test holds
+#: them to each other.
+SNAPSHOT_FIELDS = ("title", "market", "stockAt", "stockKnown", "lowStock", "options", "products")
+PRODUCT_FIELDS = ("name", "code", "desc", "specs", "qty", "known", "stockText",
+                  *STOCK_PRESENTATION_KEYS, "cats", "img")
+OPTION_FIELDS = ("description", "specs", "stock", "stockDate", "code", "contents")
+SPEC_LABELS = frozenset(label for _, label in cat.SPEC_FIELDS) | {"Category", "Options"}
+
+_PRICE_SCAN_KEYS = ("name", "code", "desc", "stockText", *STOCK_PRESENTATION_KEYS)
 
 
 def assert_snapshot_price_free(products: list[dict], title: str = "") -> None:
@@ -559,7 +590,7 @@ def _insert(token: str, *, title: str, market: str, products: list[dict],
              now, by[:200], expires_at))
         share_id = int(cur.lastrowid)
         if pdf is not None:
-            name = f"share-{share_id}.pdf"
+            name = pdf_name(share_id)
             (pdf_dir() / name).write_bytes(pdf)
             conn.execute("UPDATE catalogue_shares SET pdf_file=?, pdf_bytes=? WHERE id=?",
                          (name, len(pdf), share_id))
@@ -584,8 +615,11 @@ def spawn(job_token: str, rows: list[dict], **kw) -> None:
             return
         record, error = None, ""
         try:
-            record = asyncio.run(_build(job, rows, **kw))
-        except (ShareError, cat.CatalogueError) as exc:
+            # a restore replaces the table this ends in and the pictures it
+            # gathers on the way, so it waits, or this does not start
+            with maintenance.writing():
+                record = asyncio.run(_build(job, rows, **kw))
+        except (ShareError, cat.CatalogueError, maintenance.Busy) as exc:
             error = str(exc)[:200]
         except Exception as exc:              # pragma: no cover - defensive
             error = f"The catalogue could not be shared ({exc.__class__.__name__})."
@@ -627,7 +661,7 @@ def resolve(token: str) -> tuple[dict | None, str]:
     #: through each of them to serve one photograph is the difference
     #: between a page that opens and one that crawls.
     row = aa._connect().execute(
-        "SELECT id, title, market, products, options, stock_at, allow_pdf, "
+        "SELECT id, token_hash, title, market, products, options, stock_at, allow_pdf, "
         "pdf_file, pdf_bytes, created_at, created_by, expires_at, revoked_at, "
         "views, last_viewed_at FROM catalogue_shares WHERE token_hash=?",
         (hash_token(token),)).fetchone()
@@ -658,13 +692,16 @@ def count_view(share_id: int) -> None:
 
 #: Parsed snapshots, kept briefly. Bounded and short-lived: this is a read
 #: cache in front of one SQLite row, not a second copy of the store.
-_SNAPSHOTS: dict[int, tuple[float, dict]] = {}
+#: by the link's hash and not by the share's number: a restore can put another
+#: client's catalogue under a number this process still remembers
+_SNAPSHOTS: dict[str, tuple[float, dict]] = {}
 _SNAPSHOT_MAX = 8
 _SNAPSHOT_TTL_S = 300.0
 
 
-def _forget(share_id: int) -> None:
-    _SNAPSHOTS.pop(share_id, None)
+def _forget(row) -> None:
+    _SNAPSHOTS.pop(row["token_hash"], None)
+    _HASHES.pop(row["token_hash"], None)
 
 
 def snapshot_of(row: dict) -> dict:
@@ -677,20 +714,21 @@ def snapshot_of(row: dict) -> dict:
     share_id = int(row.get("id") or 0)
     raw = row.get("snapshot")
     if raw is None and share_id:
-        hit = _SNAPSHOTS.get(share_id)
+        link = str(row.get("token_hash") or "")
+        hit = _SNAPSHOTS.get(link)
         now = time.time()
         if hit is not None and now - hit[0] < _SNAPSHOT_TTL_S:
             return hit[1]
         from . import adminauth as aa
 
         got = aa._connect().execute(
-            "SELECT snapshot FROM catalogue_shares WHERE id=?",
-            (share_id,)).fetchone()
+            "SELECT snapshot FROM catalogue_shares WHERE id=? AND token_hash=?",
+            (share_id, link)).fetchone()
         raw = got["snapshot"] if got else ""
         data = _parse_snapshot(raw)
         if len(_SNAPSHOTS) >= _SNAPSHOT_MAX:
             _SNAPSHOTS.pop(next(iter(_SNAPSHOTS)), None)
-        _SNAPSHOTS[share_id] = (now, data)
+        _SNAPSHOTS[link] = (now, data)
         return data
     return _parse_snapshot(raw)
 
@@ -705,38 +743,70 @@ def _snapshot_ok(data) -> bool:
     def text(v) -> bool:
         return v is None or isinstance(v, str)
 
+    def number(v) -> bool:
+        # Python also reads NaN and Infinity out of JSON, and no browser does
+        return v is None or (isinstance(v, (int, float)) and -2 ** 53 < v < 2 ** 53)
+
     def texts(v) -> bool:
         return v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v))
 
     def spec(v) -> bool:
         return (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)
-                and isinstance(v[1], (str, int, float)))
+                and (isinstance(v[1], str) or (v[1] is not None and number(v[1]))))
 
     def product(p) -> bool:
         return (isinstance(p, dict)
                 and all(text(p.get(k)) for k in ("name", "code", "desc", "stockState",
                                                  "stockLabel", "stockFigure", "stockText"))
                 and texts(p.get("cats")) and texts(p.get("img"))
-                and isinstance(p.get("qty") or 0, (int, float))
+                and all(map(_HASH_RE.fullmatch, p.get("img") or []))
+                and number(p.get("qty")) and isinstance(p.get("known"), (bool, type(None)))
                 and isinstance(p.get("specs") or [], list) and all(map(spec, p.get("specs") or [])))
 
-    return (isinstance(data, dict) and text(data.get("title")) and text(data.get("market"))
+    return (isinstance(data, dict) and text(data.get("title"))
+            and data.get("market") in (None, "", *config.JASANI_HOSTS)
+            and number(data.get("stockAt")) and number(data.get("lowStock"))
+            and isinstance(data.get("stockKnown"), (bool, type(None)))
             and isinstance(data.get("options") or {}, dict)
             and isinstance(data.get("products") or [], list)
             and all(map(product, data.get("products") or [])))
 
 
-def _loads(raw) -> dict | None:
-    """A stored snapshot, or None when it is not one."""
+def _public(data: dict) -> dict:
+    """A snapshot with the fields a visitor may read, and no other."""
+    def product(p: dict) -> dict:
+        out = {k: p[k] for k in PRODUCT_FIELDS if k in p}
+        if out.get("specs"):
+            out["specs"] = [row for row in out["specs"] if row[0] in SPEC_LABELS]
+        return out
+
+    out = {k: data[k] for k in SNAPSHOT_FIELDS if k in data}
+    if out.get("options"):
+        out["options"] = {k: bool(v) for k, v in out["options"].items() if k in OPTION_FIELDS}
+    if out.get("products"):
+        out["products"] = [product(p) for p in out["products"]]
+    return out
+
+
+def _loads(raw) -> tuple[dict | None, bool]:
+    """(what may be shown of a stored snapshot, whether that is all of it).
+
+    None when it is not one of ours: the wrong shape, or a price in its text,
+    which nothing the panel writes can hold.
+    """
     try:
         data = json.loads(raw or "{}")
-    except (TypeError, ValueError, RecursionError):
-        return None
-    return data if _snapshot_ok(data) else None
+        if not _snapshot_ok(data):
+            return None, False
+        public = _public(data)
+        assert_snapshot_price_free(public.get("products") or [], public.get("title") or "")
+    except (ShareError, TypeError, ValueError, RecursionError):
+        return None, False
+    return public, public == data
 
 
 def _parse_snapshot(raw) -> dict:
-    data = _loads(raw)
+    data, _ = _loads(raw)
     if data is None:
         return {}
     from .jasani import without_supplier_name as clean
@@ -802,7 +872,7 @@ def index_payload(row: dict) -> dict:
 
 #: Which pictures one share may serve, remembered alongside the snapshot it
 #: came from so a grid of twenty-four images resolves it once.
-_HASHES: dict[int, tuple[float, frozenset]] = {}
+_HASHES: dict[str, tuple[float, frozenset]] = {}
 _HASHES_MAX = 24
 _HASHES_TTL_S = 300.0
 
@@ -814,8 +884,8 @@ def hashes_for(row: dict) -> frozenset:
     secrecy; it is scope. A link hands out the catalogue it was made for, and
     nothing else in the store.
     """
-    share_id = int(row.get("id") or 0)
-    hit = _HASHES.get(share_id)
+    link = str(row.get("token_hash") or "")
+    hit = _HASHES.get(link)
     now = time.time()
     if hit is not None and now - hit[0] < _HASHES_TTL_S:
         return hit[1]
@@ -823,8 +893,8 @@ def hashes_for(row: dict) -> frozenset:
              for h in item.get("img") or []}
     if len(_HASHES) >= _HASHES_MAX:
         _HASHES.pop(next(iter(_HASHES)), None)
-    _HASHES[share_id] = (now, frozenset(found))
-    return _HASHES[share_id][1]
+    _HASHES[link] = (now, frozenset(found))
+    return _HASHES[link][1]
 
 
 def product_payload(row: dict, index: int) -> dict | None:
@@ -861,7 +931,7 @@ def listing(limit: int = SHARES_LISTED) -> list[dict]:
         state = ("revoked" if row["revoked_at"] else
                  "expired" if row["expires_at"] and row["expires_at"] < now else "live")
         out.append({
-            "id": row["id"], "title": row["title"], "market": row["market"],
+            "id": row["id"], "title": cat.document_title(row["title"]), "market": row["market"],
             "products": row["products"], "allowPdf": bool(row["allow_pdf"]),
             "pdfBytes": row["pdf_bytes"], "createdAt": row["created_at"],
             "createdBy": row["created_by"], "expiresAt": row["expires_at"],
@@ -891,9 +961,9 @@ def revoke(share_id: int, by: str) -> dict | None:
             conn.commit()
             if (document := pdf_path(row)) is not None:
                 document.unlink(missing_ok=True)
-    _HASHES.pop(share_id, None)
-    _forget(share_id)
-    return {"id": share_id, "title": row["title"], "products": row["products"]}
+    _forget(row)
+    return {"id": share_id, "title": cat.document_title(row["title"]),
+            "products": row["products"]}
 
 
 # ---------------- keeping the store honest ----------------
@@ -917,27 +987,34 @@ def cleanup(now: float | None = None, grace: float | None = None) -> dict:
     from . import adminauth as aa
 
     stamp = int(now if now is not None else time.time())
-    hold = stamp - (ASSET_GRACE_S if grace is None else grace)
+    grace = ASSET_GRACE_S if grace is None else grace
+    hold = stamp - grace
+
+    def recent(path) -> bool:
+        return bool(grace) and path.stat().st_mtime > hold
+
     expired = 0
     with aa._lock:
         conn = aa._connect()
         rows = conn.execute(
-            "SELECT id, pdf_file FROM catalogue_shares WHERE snapshot<>'' "
+            "SELECT id, token_hash, pdf_file FROM catalogue_shares WHERE snapshot<>'' "
             "AND expires_at IS NOT NULL AND expires_at < ?", (stamp,)).fetchall()
         for row in rows:
             conn.execute("UPDATE catalogue_shares SET snapshot='', pdf_file='', "
                          "pdf_bytes=0 WHERE id=?", (row["id"],))
-            _forget(int(row["id"]))
-            _HASHES.pop(int(row["id"]), None)
+            _forget(row)
             if (document := pdf_path(row)) is not None:
                 document.unlink(missing_ok=True)
             expired += 1
         if expired:
             conn.commit()
         live = conn.execute(
-            "SELECT snapshot FROM catalogue_shares WHERE snapshot<>''").fetchall()
+            "SELECT id, snapshot, pdf_file FROM catalogue_shares WHERE snapshot<>''").fetchall()
     keep: set[str] = set()
+    owned: set[str] = set()
     for row in live:
+        if (document := pdf_path(row)) is not None:
+            owned.add(document.name)
         for item in snapshot_of(dict(row)).get("products") or []:
             for digest in item.get("img") or []:
                 keep.add(str(digest))
@@ -951,14 +1028,17 @@ def cleanup(now: float | None = None, grace: float | None = None) -> dict:
             (hold,)).fetchall()
     keep.update(str(r["hash"]) for r in fresh)
     removed = freed = 0
-    for path in assets_dir().glob("*.webp"):
-        if path.stem not in keep:
-            try:
+    #: a document that is not some live share's own can never be served, and
+    #: it is still a copy of somebody's catalogue
+    for path in [p for p in assets_dir().glob("*.webp") if p.stem not in keep] + [
+            p for p in pdf_dir().glob("*.pdf") if p.name not in owned]:
+        try:
+            if not recent(path):
                 freed += path.stat().st_size
                 path.unlink()
                 removed += 1
-            except OSError:
-                pass
+        except OSError:
+            pass
     #: a writer that died mid-write left a `.part` behind; nothing else ever
     #: does, so anything older than the grace period is debris
     for path in assets_dir().glob("*.part"):
@@ -991,7 +1071,8 @@ def cleanup_due(force: bool = False) -> dict | None:
         return None
     _last_cleanup = now
     try:
-        return cleanup(now)
+        with maintenance.writing():           # not in the middle of a restore
+            return cleanup(now)
     except Exception:                         # pragma: no cover - defensive
         return None                           # housekeeping never fails a page
 
@@ -1012,11 +1093,10 @@ def _size(path) -> int:
 # need to: the client already holds it, and the database only ever had its
 # SHA-256.
 
-#: How much of a backup shared-catalogue imagery may take. The restore path
-#: refuses a file over `backup.MAX_RESTORE_BYTES` (80 MB) and the rest of a
-#: backup — the media library above all — has to fit beside this.
-BACKUP_ASSET_BUDGET = 30 * 1024 * 1024
-_PDF_NAME = re.compile(r"^share-\d{1,12}\.pdf$")
+#
+# There is no size limit here. A backup that outgrows one file is written as
+# several (`backup.create_set`), so nothing a client's link needs is ever left
+# out to make it fit.
 
 
 def is_live(row: dict, now: float | None = None) -> bool:
@@ -1026,90 +1106,74 @@ def is_live(row: dict, now: float | None = None) -> bool:
             and (not row.get("expires_at") or int(row["expires_at"]) > stamp))
 
 
-def backup_state(budget: int = BACKUP_ASSET_BUDGET) -> dict:
+def backup_state() -> dict:
     """The share rows, and the files the live ones need.
 
     Every row is carried, because who shared what and when it was stopped is
     history worth keeping and costs a few hundred bytes. The **weight** — the
     snapshot, the pictures, the document — is carried only for a share that
-    still answers, and only while it fits the budget. Newest first, because a
-    link made this week is the one somebody is still looking at.
+    still answers.
 
-    A live share whose imagery does not fit keeps its row and its snapshot, so
-    the link still opens and every word of the catalogue is there; it simply
-    comes back without photographs, which the viewer already draws properly.
-    A share whose document does not fit comes back as a view-only link rather
-    than one with a Download button that 404s.
+    `missing` counts files a live share names and the server no longer has.
+    There is nothing to carry for those, and the backup says so rather than
+    leaving it to be found out after a restore.
     """
     from . import adminauth as aa
 
-    rows = [dict(r) for r in aa._connect().execute(
-        "SELECT * FROM catalogue_shares ORDER BY created_at DESC").fetchall()]
     now = time.time()
     shares: list[dict] = []
-    assets: dict[str, int] = {}              # hash -> bytes
-    pdfs: dict[str, int] = {}                # file name -> bytes
-    spent = 0
-    dropped = {"assets": 0, "pdfs": 0}
-    for row in rows:
-        out = dict(row)
+    assets: set[str] = set()
+    pdfs: list[str] = []
+    missing = live = 0
+    for found in aa._connect().execute(
+            "SELECT * FROM catalogue_shares ORDER BY created_at DESC").fetchall():
+        row = dict(found)
+        shares.append(row)
         if not is_live(row, now):
             #: history without weight: a withdrawn or lapsed link has nothing
             #: left to serve, so its copy of the catalogue is not carried
-            out["snapshot"] = ""
-            out["pdf_file"] = ""
-            out["pdf_bytes"] = 0
-            shares.append(out)
+            row.update(snapshot="", pdf_file="", pdf_bytes=0)
             continue
-        wanted: dict[str, int] = {}
-        for digest in sorted(hashes_for(row)):
-            if digest in assets:
-                continue                     # another share already paid for it
-            path = asset_path(digest)
-            if path is not None:
-                wanted[digest] = _size(path)
-        document = pdf_path(row)
-        pdf_size = _size(document) if document and document.exists() else 0
-        if spent + sum(wanted.values()) <= budget:
-            assets.update(wanted)
-            spent += sum(wanted.values())
-        else:
-            dropped["assets"] += 1
-        if pdf_size and spent + pdf_size <= budget:
-            pdfs[str(row["pdf_file"])] = pdf_size
-            spent += pdf_size
-        elif row.get("pdf_file"):
-            out["pdf_file"] = ""
-            out["pdf_bytes"] = 0
-            dropped["pdfs"] += 1
-        shares.append(out)
-    index = []
-    if assets:
-        marks = ",".join("?" * len(assets))
-        index = [dict(r) for r in aa._connect().execute(
-            f"SELECT url_key, hash, bytes, fetched_at, last_used_at "
-            f"FROM catalogue_assets WHERE hash IN ({marks})",
-            tuple(assets)).fetchall()]
-    return {"shares": shares, "assets": index, "files": sorted(assets),
-            "pdfs": sorted(pdfs), "bytes": spent, "dropped": dropped,
-            "live": sum(1 for r in rows if is_live(r, now))}
+        live += 1
+        for digest in hashes_for(row) - assets:
+            if asset_path(digest) is None:
+                missing += 1
+            else:
+                assets.add(digest)
+        if row["pdf_file"]:
+            document = pdf_path(row)
+            if document is not None and document.exists():
+                pdfs.append(document.name)
+            else:
+                row.update(pdf_file="", pdf_bytes=0)
+                missing += 1
+    index = [dict(r) for r in aa._connect().execute(
+        "SELECT url_key, hash, bytes, fetched_at, last_used_at FROM catalogue_assets").fetchall()
+        if r["hash"] in assets]
+    return {"shares": shares, "assets": index, "files": sorted(assets), "pdfs": sorted(pdfs),
+            "missing": missing, "live": live}
 
 
-def checked_state(shares: list[dict] | None, assets: list[dict] | None
-                  ) -> tuple[list[dict] | None, list[dict], int]:
-    """The rows of a backup that may go back, and how much was left out.
+def checked_state(shares: list[dict] | None, assets: list[dict] | None, documents=()
+                  ) -> tuple[list[dict] | None, list[dict], set[str], int]:
+    """(rows that may go back, picture index, documents to put back, refused).
 
-    Raises `ValueError` or `TypeError` on a row that is not a share at all,
-    before anything has been written. A share naming a document it could not
-    have been given keeps its page and loses its Download button; one whose
-    catalogue cannot be read has nothing to open and is left out.
+    `documents` is what the backup holds. Raises `ValueError` or `TypeError` on
+    a row that is not a share at all, before anything has been written.
+
+    A share is left out when it cannot be one of ours: no usable number or
+    link, the number or link of a share already accepted, or a catalogue that
+    cannot be read or that states a price. One that names a document which is
+    not its own, or which the backup does not hold, keeps its page and loses
+    its Download button: a document already on this server under the same
+    number may be somebody else's.
     """
     if shares is None:
-        return None, [], 0
-    kept, refused = [], 0
+        return None, [], set(), 0
+    kept, owned, refused = [], set(), 0
+    taken: set = set()
+    now = int(time.time())
     for r in shares:
-        if not r.get("token_hash"):
-            continue
         row = dict(r)
         for key in ("id", "products", "pdf_bytes", "created_at", "views"):
             row[key] = int(row.get(key) or 0)
@@ -1117,21 +1181,38 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None
             row[key] = int(row[key]) if row.get(key) else None
         for key in ("token_hash", "title", "market", "options", "snapshot",
                     "pdf_file", "created_by", "revoked_by"):
-            if not isinstance(row.get(key) or "", str):
+            row[key] = row.get(key) or ""
+            if not isinstance(row[key], str):
                 raise ValueError(key)
-        if _loads(row.get("snapshot")) is None:
+        public, whole = _loads(row["snapshot"])
+        if (public is None or not 0 < row["id"] < 2 ** 53 or row["market"] not in config.JASANI_HOSTS
+                or not _HASH_RE.fullmatch(row["token_hash"])
+                or taken & {row["id"], row["token_hash"]}):
             refused += 1
             continue
-        if row.get("pdf_file") and not pdf_name_ok(row["pdf_file"]):
-            row["pdf_file"], row["pdf_bytes"] = "", 0
+        taken |= {row["id"], row["token_hash"]}
+        if not whole:
+            row["snapshot"] = json.dumps(public, ensure_ascii=False)
             refused += 1
+        if row["pdf_file"]:
+            if (row["pdf_file"] == pdf_name(row["id"]) and row["pdf_file"] in documents
+                    and row["allow_pdf"] and row["snapshot"] and not row["revoked_at"]):
+                owned.add(row["pdf_file"])
+            else:
+                row["pdf_file"], row["pdf_bytes"] = "", 0
+                refused += 1
         kept.append(row)
-    named = [a for a in assets or [] if a.get("url_key") and a.get("hash")]
-    sound = [a for a in named if _HASH_RE.fullmatch(str(a["hash"]))]
-    for a in sound:
-        for key in ("bytes", "fetched_at", "last_used_at"):
-            int(a.get(key) or 0)
-    return kept, sound, refused + len(named) - len(sound)
+    index = []
+    for a in assets or []:
+        if (isinstance(a.get("url_key"), str) and _HASH_RE.fullmatch(a["url_key"])
+                and _HASH_RE.fullmatch(str(a.get("hash")))):
+            # a time still to come would keep a replaced photograph for ever
+            index.append({**a, "bytes": int(a.get("bytes") or 0),
+                          "fetched_at": min(now, int(a.get("fetched_at") or 0)),
+                          "last_used_at": min(now, int(a.get("last_used_at") or now))})
+        else:
+            refused += 1
+    return kept, index, owned, refused
 
 
 def restore_state(shares: list[dict] | None, assets: list[dict] | None,
@@ -1150,7 +1231,8 @@ def restore_state(shares: list[dict] | None, assets: list[dict] | None,
     """
     from . import adminauth as aa
 
-    shares, assets, _ = checked_state(shares, assets)
+    shares, assets, _, _ = checked_state(shares, assets,
+                                         {p.name for p in pdf_dir().glob("*.pdf")})
     with aa._lock:
         conn = aa._connect()
         try:
@@ -1179,7 +1261,7 @@ def write_state(conn, shares: list[dict] | None, assets: list[dict]) -> dict:
     conn.execute("DELETE FROM catalogue_shares")
     for r in shares:
         conn.execute(
-            "INSERT OR REPLACE INTO catalogue_shares (id, token_hash, title, "
+            "INSERT INTO catalogue_shares (id, token_hash, title, "
             "market, products, options, snapshot, stock_at, allow_pdf, "
             "pdf_file, pdf_bytes, created_at, created_by, expires_at, "
             "revoked_at, revoked_by, views, last_viewed_at) "
@@ -1204,10 +1286,6 @@ def write_state(conn, shares: list[dict] | None, assets: list[dict]) -> dict:
 
 def asset_name_ok(name: str) -> bool:
     return bool(_HASH_RE.fullmatch(name[:-5])) if name.endswith(".webp") else False
-
-
-def pdf_name_ok(name: str) -> bool:
-    return bool(_PDF_NAME.fullmatch(name))
 
 
 def store_status() -> dict:

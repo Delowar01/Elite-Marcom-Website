@@ -1,0 +1,64 @@
+"""One restore at a time, and nobody saving into the middle of it.
+
+A restore replaces most of what the panel owns, in files and in the database,
+and takes seconds. Two at once, or a save landing half way through one, would
+leave a website that is neither the backup nor what was there before. So a
+restore runs **alone**, and everything that writes what a restore replaces
+says that it is **writing**: any number may write together, none while a
+restore runs, and a restore waits for those already at it.
+
+The lock is SQLite's own, on an empty file of its own. It holds between the
+processes of a server as well as between its threads, on Windows and on Linux
+alike, and the operating system lets go of it when a process dies, so a
+restore that was killed can never leave the panel locked.
+"""
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+
+from . import config
+
+#: How long a restore waits for saves that are already running to finish.
+WAIT_S = 15.0
+
+
+class Busy(Exception):
+    """Somebody else holds it. Says so in words an admin can act on."""
+
+
+def _open(wait: float) -> sqlite3.Connection:
+    config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(config.RUNTIME_DIR / "restore-lock.db", timeout=wait,
+                           isolation_level=None, check_same_thread=False)
+
+
+@contextmanager
+def writing():
+    """Held around anything that writes what a restore replaces."""
+    conn = _open(0)
+    try:
+        try:
+            conn.execute("BEGIN")
+            conn.execute("SELECT 1 FROM sqlite_master").fetchone()      # takes the shared lock
+        except sqlite3.OperationalError:
+            raise Busy("A backup is being restored. Nothing was saved; please try again "
+                       "in a minute.") from None
+        yield
+    finally:
+        conn.close()
+
+
+@contextmanager
+def alone(wait: float | None = None):
+    """Held by a restore, from its first check to its last file."""
+    conn = _open(WAIT_S if wait is None else wait)
+    try:
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError:
+            raise Busy("Another restore, or something still being saved, is in the way. "
+                       "Nothing was changed; please try again in a minute.") from None
+        yield
+    finally:
+        conn.close()
