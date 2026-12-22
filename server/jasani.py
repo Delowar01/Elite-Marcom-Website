@@ -1546,6 +1546,29 @@ def stock_known(market: str) -> bool:
     return bool(cached and cached.get("stockAt"))
 
 
+#: How many search terms one query may carry. A page holds up to 500 items and
+#: a catalogue up to 500 products, so a pasted column of codes may name as
+#: many. This is the only place the figure is written: it used to be 20, in
+#: five copies here and in the routes and a sixth in the browser, and a list
+#: of a hundred codes quietly found twenty of them.
+MAX_SEARCH_TERMS = 500
+
+
+def search_terms(raw: str | list[str] | None) -> list[str]:
+    """The terms in a query: Enter, a comma and a pasted column all split.
+
+    A repeated term is one term, whatever its case, so a list with duplicates
+    in it does not push real codes past the ceiling.
+    """
+    parts = raw if isinstance(raw, (list, tuple)) else re.split(r"[,\r\n\t]", raw or "")
+    seen: dict[str, str] = {}
+    for part in parts:
+        term = str(part).strip()
+        if term:
+            seen.setdefault(term.lower(), term)
+    return list(seen.values())[:MAX_SEARCH_TERMS]
+
+
 def item_list(market: str, *, terms: list[str] | None = None, field: str = "all",
               stock: str = "", brand: str = "", colour: str = "", category: str = "",
               visibility: str = "", hide_zero: bool = False,
@@ -1587,7 +1610,7 @@ def item_list(market: str, *, terms: list[str] | None = None, field: str = "all"
     }
 
     keys = _SEARCH_FIELDS.get(field, _SEARCH_FIELDS["all"])
-    needles = [t.strip().lower() for t in (terms or []) if t.strip()][:20]
+    needles = [t.lower() for t in search_terms(terms)]
     #: whether a caller may *use* a price band is the route's decision — it
     #: knows the role — and it says so by passing None. This function no
     #: longer second-guesses it from `with_prices`, because that conflated

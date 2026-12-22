@@ -18,6 +18,7 @@ call or lets a price out.
 from __future__ import annotations
 
 import json
+import pathlib
 import time
 
 import pytest
@@ -736,3 +737,132 @@ def test_every_protected_selector_is_named_in_one_place():
     needs = needs[:needs.index("\n    internal = ")]
     for name in admin_api.PRICE_SENSITIVE_SORTS | admin_api.INTERNAL_STOCK_FILTERS:
         assert f'"{name}"' in needs, (name, needs)
+
+
+# ================ a pasted list of codes finds all of them ================
+#
+# "Search only ever shows 20 products" was reported against the Items screen,
+# and it was neither the page size nor the dataset: the query was cut to its
+# first twenty terms, in the browser and again in five places on the server,
+# so a column of a hundred SKUs found twenty of them on any page size.
+
+def codes(n: int, start: int = 0) -> list[str]:
+    return [f"ITGL {k:04d}" for k in range(start, start + n)]
+
+
+def searched(client_=None, **body) -> dict:
+    payload = {"market": "ksa", "perPage": 500, **body}
+    who = client_ or client
+    head = {"X-CSRF": who.get("/api/admin/me").json()["csrf"]}
+    res = who.post("/api/admin/jasani/items", json=payload, headers=head)
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+@pytest.mark.parametrize("how_many", [1, 20, 21, 100, 499, 500])
+@pytest.mark.parametrize("joiner", [",", "\n", "\t", "\r\n"])
+def test_every_code_in_a_pasted_list_is_found(how_many, joiner):
+    wanted = codes(how_many, start=200)
+    d = searched(q=joiner.join(wanted))
+    assert d["matched"] == how_many
+    assert sorted(i["code"] for i in d["items"]) == wanted
+    assert len(d["ids"]) == how_many and d["pages"] == 1
+
+
+def test_the_ceiling_is_five_hundred_and_the_panel_is_told():
+    d = searched(q=",".join(codes(650)))
+    assert d["maxTerms"] == jasani.MAX_SEARCH_TERMS == 500
+    assert d["matched"] == 500
+
+
+def test_a_repeated_code_does_not_use_up_a_place():
+    d = searched(q=",".join(codes(1) * 400 + ["itgl 0000"] * 200 + codes(499, start=1)))
+    assert d["matched"] == 500
+
+
+def test_a_broad_search_is_counted_in_full_and_shown_five_hundred_at_a_time():
+    """The ceiling is on one page and on the terms, never on the count."""
+    first = searched(q="Product")
+    assert first["matched"] == TOTAL and first["pages"] == 2
+    second = searched(q="Product", page=2)
+    assert len(first["items"]) == len(second["items"]) == 500
+    assert not {i["id"] for i in first["items"]} & {i["id"] for i in second["items"]}
+
+
+@pytest.mark.parametrize("how_many", [20, 100, 500])
+def test_the_catalogue_is_built_from_the_same_list_the_screen_found(how_many):
+    q = ",".join(codes(how_many, start=100))
+    assert len(q) > 400 or how_many == 20        # past the old limit on `q`
+    d = searched(q=q)
+    c = count(q=q)
+    assert c["count"] == how_many and c["allowed"] is True
+    assert ids_for({"market": "ksa", "scope": "filtered", "q": q}) == d["ids"]
+    assert ids_for({"market": "ksa", "scope": "filtered", "q": q}, share=True) == d["ids"]
+
+
+def test_other_filters_and_the_sort_still_apply_to_a_long_list():
+    q = ",".join(codes(500))
+    d = searched(q=q, brand="Alpha", minStock="100", sort="stockDesc")
+    stock = [i["available"] for i in d["items"]]
+    assert {i["brand"] for i in d["items"]} == {"Alpha"}
+    assert stock == sorted(stock, reverse=True) and min(stock) >= 100
+    assert d["matched"] == 200                   # odd numbers from 101 to 499
+
+
+def test_a_long_list_stays_inside_the_market_it_was_searched_in():
+    """The same codes exist in both markets; the ids never do."""
+    q = ",".join(codes(500))
+    ksa, uae = searched(q=q), searched(q=q, market="uae")
+    assert ksa["matched"] == 500 and uae["matched"] == 40
+    assert all(i.startswith("ksa-") for i in ksa["ids"])
+    assert all(i.startswith("uae-") for i in uae["ids"])
+
+
+def test_a_long_list_costs_no_supplier_call(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("a search reached the supplier")
+
+    monkeypatch.setattr(jasani, "_fetch", boom)
+    def spent():
+        return {m: b["used"] for m, b in jasani.budget_status_all().items()}
+
+    before = spent()
+    q = ",".join(codes(500))
+    searched(q=q)
+    count(q=q)
+    assert spent() == before
+
+
+def test_asking_by_post_and_asking_by_address_are_one_question():
+    """A list this long does not fit in an address, so the panel posts it; the
+    address still answers for anything that already uses it."""
+    asked = {"market": "ksa", "q": "ITGL 01", "stock": "low", "sort": "name", "perPage": 50}
+    assert searched(**asked) == listed(**asked)
+
+
+def test_posting_a_search_is_signed_in_checked_and_bounded(catalog_client):
+    url = "/api/admin/jasani/items"
+    assert TestClient(app).post(url, json={"market": "ksa"}).status_code == 401
+    assert client.post(url, json={"market": "ksa"}).status_code == 403     # no CSRF token
+    assert client.post(url, json={"market": "ksa", "q": "x" * 200_000},
+                       headers=csrf()).status_code == 422
+    lean = searched(catalog_client, q=",".join(codes(100)), sort="priceDesc", stock="booked")
+    assert lean["matched"] == 100 and lean["canSeePrices"] is False
+    assert not any("price" in i or "booked" in i for i in lean["items"])
+
+
+@pytest.mark.parametrize("how_many", [20, 100, 500])
+def test_an_export_carries_the_whole_list_that_was_searched_for(how_many):
+    res = client.post("/api/admin/jasani/items-export", headers=csrf(), json={
+        "market": "ksa", "q": ",".join(codes(how_many)), "format": "csv", "scope": "filtered"})
+    assert res.status_code == 200, res.text
+    assert "attachment" in res.headers["content-disposition"]
+    assert len(res.text.strip().splitlines()) == how_many + 1
+
+
+def test_the_panel_has_no_ceiling_of_its_own():
+    script = (pathlib.Path(__file__).parents[1] / "server/adminui/assets/app.js").read_text(
+        encoding="utf-8")
+    assert "terms.length >= 20" not in script
+    assert "20 search terms" not in script
+    assert "maxTerms" in script

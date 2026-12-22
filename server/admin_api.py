@@ -12,9 +12,10 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi import (APIRouter, File, Form, Header, HTTPException, Query, Request, Response,
+                     UploadFile)
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -741,46 +742,82 @@ def _min_stock(raw: str) -> int | None:
     return min(n, 10_000_000)
 
 
+#: room for `jasani.MAX_SEARCH_TERMS` product names, not only codes
+MAX_QUERY_CHARS = 60_000
+
+
+class ItemsQuery(BaseModel):
+    """What the Items screen is asking for. One shape, read from the address
+    or from a body: five hundred pasted codes are longer than an address may
+    safely be, so the panel posts the question and nothing is written."""
+    market: Literal["ksa", "uae"] = "ksa"
+    q: str = Field(default="", max_length=MAX_QUERY_CHARS)
+    field: str = "all"
+    stock: str = ""
+    brand: str = ""
+    colour: str = ""
+    category: str = ""
+    visibility: str = ""
+    hideZero: bool = False
+    priceMin: str = ""
+    priceMax: str = ""
+    minStock: str = ""
+    sort: str = "featured"
+    page: int = 1
+    perPage: int = 25
+
+
+class ItemsExport(ItemsQuery):
+    format: str = "csv"
+    scope: str = "filtered"
+
+
 @router.get("/api/admin/jasani/items")
-async def admin_jasani_items(request: Request,
-                             market: Literal["ksa", "uae"] = "ksa",
-                             q: str = "", field: str = "all", stock: str = "",
-                             brand: str = "", colour: str = "", category: str = "",
-                             visibility: str = "", hideZero: bool = False,
-                             priceMin: str = "", priceMax: str = "",
-                             minStock: str = "",
-                             sort: str = "featured", page: int = 1, perPage: int = 25):
-    """The Jasani items table. Reads the cached snapshot only — opening this
-    page never spends one of the market's five daily supplier calls."""
+async def admin_jasani_items(request: Request, ask: Annotated[ItemsQuery, Query()]):
+    """The Items table. Reads the cached snapshot only — opening this page
+    never spends one of the market's five daily supplier calls."""
+    return _items_page(require_perm(request, "jasani.view"), ask)
+
+
+@router.post("/api/admin/jasani/items")
+async def admin_jasani_items_search(request: Request, ask: ItemsQuery,
+                                    x_csrf: str | None = Header(default=None)):
     session = require_perm(request, "jasani.view")
+    require_csrf(request, session, x_csrf)
+    return _items_page(session, ask)
+
+
+def _items_page(session, ask: ItemsQuery) -> dict:
     from . import jasani
 
+    market = ask.market
     prices = aa.has_perm(session["role"], "jasani.prices")
-    # Enter and comma both split; a pasted column arrives with newlines
-    terms = [t.strip() for t in re.split(r"[,\n\t]", q or "") if t.strip()][:20]
     #: a role that may not see a price may not select on one either, in any
     #: of the four ways the snapshot allows — see `effective_filters`
-    eff = effective_filters(session, stock=stock, sort=sort,
-                            price_min=_f(priceMin), price_max=_f(priceMax))
+    eff = effective_filters(session, stock=ask.stock, sort=ask.sort,
+                            price_min=_f(ask.priceMin), price_max=_f(ask.priceMax))
     data = jasani.item_list(
-        market, terms=terms, field=field, stock=eff["stock"], brand=brand,
-        colour=colour, category=category, visibility=visibility,
-        hide_zero=bool(hideZero), price_min=eff["price_min"],
-        price_max=eff["price_max"], min_stock=_min_stock(minStock),
-        sort=eff["sort"], with_prices=prices)
+        market, terms=jasani.search_terms(ask.q), field=ask.field, stock=eff["stock"],
+        brand=ask.brand, colour=ask.colour, category=ask.category,
+        visibility=ask.visibility, hide_zero=ask.hideZero,
+        price_min=eff["price_min"], price_max=eff["price_max"],
+        min_stock=_min_stock(ask.minStock), sort=eff["sort"], with_prices=prices)
     rows = data.pop("rows")
     # the whole snapshot is searched and filtered either way; this is only how
     # much of the result is handed to the browser at once
-    per = max(10, min(PER_PAGE_MAX, perPage))
+    per = max(10, min(PER_PAGE_MAX, ask.perPage))
     pages = max(1, (len(rows) + per - 1) // per)
-    page = max(1, min(pages, page))
+    page = max(1, min(pages, ask.page))
     status = jasani.cache_status(market)
     return {**data, "market": market, "matched": len(rows), "page": page,
             "pages": pages, "perPage": per, "canSeePrices": prices,
             "canChangeVisibility": aa.has_perm(session["role"], "jasani.visibility"),
             "items": rows[(page - 1) * per: page * per],
             "perPageOptions": list(PER_PAGE_OPTIONS),
-            "minStock": _min_stock(minStock),
+            #: the panel stops at this and says so, rather than knowing a
+            #: figure of its own
+            "maxTerms": jasani.MAX_SEARCH_TERMS,
+            "minStock": _min_stock(ask.minStock),
             # every id the filter matched, so "select all filtered" does not
             # need the rows on screen
             "ids": [r["id"] for r in rows],
@@ -793,39 +830,38 @@ async def admin_jasani_items(request: Request,
 
 
 @router.get("/api/admin/jasani/items-export")
-async def admin_jasani_items_export(request: Request, format: str = "csv",
-                                    market: Literal["ksa", "uae"] = "ksa",
-                                    q: str = "", field: str = "all", stock: str = "",
-                                    brand: str = "", colour: str = "", category: str = "",
-                                    visibility: str = "", hideZero: bool = False,
-                                    priceMin: str = "", priceMax: str = "",
-                                    minStock: str = "",
-                                    sort: str = "featured", scope: str = "filtered"):
+async def admin_jasani_items_export(request: Request, ask: Annotated[ItemsExport, Query()]):
     """The item list as CSV, Excel or a branded PDF table."""
+    return _items_export(request, require_perm(request, "jasani.view"), ask)
+
+
+@router.post("/api/admin/jasani/items-export")
+async def admin_jasani_items_export_search(request: Request, ask: ItemsExport,
+                                           x_csrf: str | None = Header(default=None)):
     session = require_perm(request, "jasani.view")
+    require_csrf(request, session, x_csrf)
+    return _items_export(request, session, ask)
+
+
+def _items_export(request: Request, session, ask: ItemsExport) -> Response:
     from . import exports, jasani
 
+    format, market = ask.format, ask.market
     if format not in ("csv", "xlsx", "pdf"):
         raise HTTPException(status_code=400, detail="Unknown export format.")
     prices = aa.has_perm(session["role"], "jasani.prices")
-    everything = scope == "all"
-    terms = [] if everything else [t.strip() for t in re.split(r"[,\n\t]", q or "") if t.strip()][:20]
-    eff = effective_filters(
-        session, stock="" if everything else stock, sort=sort,
-        price_min=None if everything else _f(priceMin),
-        price_max=None if everything else _f(priceMax))
+    everything = ask.scope == "all"
+    scope = "all" if everything else "filtered"      # it names the file
+    if everything:                            # the whole snapshot, in this order
+        ask = ItemsExport(market=market, sort=ask.sort)
+    eff = effective_filters(session, stock=ask.stock, sort=ask.sort,
+                            price_min=_f(ask.priceMin), price_max=_f(ask.priceMax))
     data = jasani.item_list(
-        market,
-        terms=terms, field=field,
-        stock=eff["stock"],
-        brand="" if everything else brand,
-        colour="" if everything else colour,
-        category="" if everything else category,
-        visibility="" if everything else visibility,
-        hide_zero=False if everything else bool(hideZero),
+        market, terms=jasani.search_terms(ask.q), field=ask.field,
+        stock=eff["stock"], brand=ask.brand, colour=ask.colour, category=ask.category,
+        visibility=ask.visibility, hide_zero=ask.hideZero,
         price_min=eff["price_min"], price_max=eff["price_max"],
-        min_stock=None if everything else _min_stock(minStock),
-        sort=eff["sort"], with_prices=prices)
+        min_stock=_min_stock(ask.minStock), sort=eff["sort"], with_prices=prices)
     items = data["rows"]
     currency = data["currency"]
     name = exports.export_filename(format, f"{market}-{scope}", prefix="jasani-items")
@@ -875,7 +911,7 @@ class CatalogueBody(BaseModel):
     ids: list[str] = Field(default_factory=list, max_length=1000)
     scope: str = Field(default="selected", max_length=20)
     minStock: str = Field(default="", max_length=12)
-    q: str = Field(default="", max_length=400)
+    q: str = Field(default="", max_length=MAX_QUERY_CHARS)
     field: str = Field(default="all", max_length=20)
     stock: str = Field(default="", max_length=20)
     brand: str = Field(default="", max_length=120)
@@ -1010,9 +1046,8 @@ def _catalogue_items(body: CatalogueBody, session: dict | None = None) -> list[d
         wanted = {str(i) for i in body.ids}
         return [r for r in rows if r["id"] in wanted]
 
-    terms = [t.strip() for t in re.split(r"[,\n\t]", body.q or "") if t.strip()][:20]
     return jasani.item_list(
-        body.market, terms=terms, field=body.field, stock=eff["stock"],
+        body.market, terms=jasani.search_terms(body.q), field=body.field, stock=eff["stock"],
         brand=body.brand, colour=body.colour, category=body.category,
         visibility=body.visibility, hide_zero=bool(body.hideZero),
         price_min=eff["price_min"], price_max=eff["price_max"],
@@ -1034,13 +1069,15 @@ def _filter_summary(body: CatalogueBody, session: dict | None = None) -> list[st
     eff = effective_filters(session, stock=body.stock, sort=body.sort,
                             price_min=_f(body.priceMin),
                             price_max=_f(body.priceMax))
+    from . import jasani
+
     out = [body.market.upper()]
     if body.scope != "filtered":
         return out
     minimum = _min_stock(body.minStock)
     if minimum:
         out.append(f"Minimum stock \u2265 {minimum:,}")
-    terms = [t.strip() for t in re.split(r"[,\n\t]", body.q or "") if t.strip()][:20]
+    terms = jasani.search_terms(body.q)
     if terms:
         shown = ", ".join(terms[:4]) + ("\u2026" if len(terms) > 4 else "")
         out.append(f"Search: {shown}")
@@ -1060,8 +1097,6 @@ def _filter_summary(body: CatalogueBody, session: dict | None = None) -> list[st
         out.append("Zero stock excluded")
     low, high = eff["price_min"], eff["price_max"]
     if low is not None or high is not None:
-        from . import jasani
-
         unit = jasani.CURRENCY_BY_MARKET.get(body.market, "")
         band = (f"{low:,.0f}\u2013{high:,.0f}" if low is not None and high is not None
                 else f"from {low:,.0f}" if low is not None else f"up to {high:,.0f}")

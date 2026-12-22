@@ -116,6 +116,30 @@
       });
     });
   }
+  /* a file that is asked for with a body: the browser saves what comes back
+     under the name the server gave it */
+  function apiDownload(path, body) {
+    return fetch(path, {
+      method: "POST", body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", "X-CSRF": me ? me.csrf : "" }
+    }).then(function (res) {
+      if (res.status === 401) { location.replace("/admin"); return; }
+      if (!res.ok) {
+        return res.json().catch(function () { return {}; })
+          .then(function (data) { apiErr({ data: data }); });
+      }
+      var named = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+      return res.blob().then(function (blob) {
+        var a = document.createElement("a"), url = URL.createObjectURL(blob);
+        a.href = url;
+        a.download = named ? named[1] : "export";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      });
+    }).catch(function () { toast("The file could not be downloaded — try again.", true); });
+  }
   function apiErr(r) {
     toast((r.data && r.data.detail) || "That did not work — try again.", true);
   }
@@ -6024,21 +6048,21 @@
     category: "", visibility: "", sort: "featured", hideZero: false,
     priceMin: "", priceMax: "",
     page: 1, perPage: 50, listScroll: 0, gallery: 0, data: null,
-    minStock: "", picked: {}, pickedN: 0
+    minStock: "", picked: {}, pickedN: 0, allTerms: false
   };
+  var JZ_TERMS_SHOWN = 20;      // the rest fold behind one button
 
-  function jzQuery(extra) {
+  /* What the screen is asking for. It is posted rather than put in the
+     address: a pasted column of 500 codes is longer than an address may be. */
+  function jzAsk() {
     var s = jzState;
-    var q = {
+    return {
       market: s.market, q: s.terms.join(","), field: s.field, stock: s.stock,
       brand: s.brand, colour: s.colour, category: s.category,
-      visibility: s.visibility, hideZero: s.hideZero ? "true" : "false",
-      priceMin: s.priceMin, priceMax: s.priceMax,
-      sort: s.sort, page: s.page, perPage: s.perPage, minStock: s.minStock
+      visibility: s.visibility, hideZero: !!s.hideZero,
+      priceMin: s.priceMin, priceMax: s.priceMax, minStock: s.minStock,
+      sort: s.sort, page: s.page, perPage: s.perPage
     };
-    Object.keys(extra || {}).forEach(function (k) { q[k] = extra[k]; });
-    return Object.keys(q).filter(function (k) { return q[k] !== "" && q[k] != null; })
-      .map(function (k) { return k + "=" + encodeURIComponent(q[k]); }).join("&");
   }
 
   function jzMoney(v) {
@@ -6074,7 +6098,9 @@
     return ["pdf", "xlsx", "csv"].map(function (fmt) {
       var names = { pdf: "PDF (branded)", xlsx: "Excel (.xlsx)", csv: "CSV (spreadsheet)" };
       return { label: names[fmt], action: function () {
-        location.href = "/api/admin/jasani/items-export?" + jzQuery({ format: fmt, scope: scope });
+        var ask = jzAsk();
+        ask.format = fmt; ask.scope = scope;
+        apiDownload("/api/admin/jasani/items-export", ask);
       } };
     });
   }
@@ -6126,7 +6152,7 @@
       var bits = param.split("/");
       return jzDetail(bits[0], decodeURIComponent(bits.slice(1).join("/")));
     }
-    api("/api/admin/jasani/items?" + jzQuery()).then(function (r) {
+    api("/api/admin/jasani/items", jzAsk()).then(function (r) {
       if (!r.ok) return apiErr(r);
       var d = jzState.data = r.data;
       var prices = d.canSeePrices, canVis = d.canChangeVisibility;
@@ -6198,10 +6224,14 @@
         '<div class="admin-panel">' +
           '<div class="jz-search">' +
             '<span class="jz-search__icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></span>' +
-            jzState.terms.map(function (term, i) {
+            jzState.terms.slice(0, jzState.allTerms ? undefined : JZ_TERMS_SHOWN).map(function (term, i) {
               return '<span class="jz-chip">' + esc(term) +
                 '<button type="button" data-jzterm="' + i + '" aria-label="Remove ' + esc(term) + '">✕</button></span>';
             }).join("") +
+            (jzState.terms.length > JZ_TERMS_SHOWN
+              ? '<button type="button" class="btn btn--ghost btn--small" id="jz-terms-more" aria-expanded="' +
+                jzState.allTerms + '">' + (jzState.allTerms ? "Show fewer terms"
+                  : "+" + jzNum(jzState.terms.length - JZ_TERMS_SHOWN) + " more terms") + "</button>" : "") +
             '<input id="jz-q" autocomplete="off" placeholder="' +
             (jzState.terms.length ? "Add another term…" : "Search name, SKU, brand, colour or category…") + '">' +
             '<select id="jz-field" aria-label="Search in">' +
@@ -6214,7 +6244,8 @@
             (jzState.terms.length ? '<button class="btn btn--ghost btn--small" id="jz-clear">Clear all</button>' : "") +
           "</div>" +
           '<p class="jz-search__hint">Press <b>Enter</b> or type a <b>comma</b> to add another term — ' +
-          "results match any of them. Paste a column of SKUs and each line becomes its own term.</p>" +
+          "results match any of them. Paste a column of up to " + jzNum(d.maxTerms) +
+          " SKUs and each line becomes its own term.</p>" +
           '<div class="jz-filters">' +
             sel("jz-sort", "Sort", jzState.sort,
                 [["featured", "Sort: featured (website order)"], ["name", "Sort: name A–Z"],
@@ -6876,13 +6907,17 @@
     });
     var q = document.getElementById("jz-q");
     function addTerms(raw) {
-      var dropped = 0;
-      raw.split(/[,\n\t]/).map(function (t) { return t.trim(); }).filter(Boolean).forEach(function (t) {
-        if (jzState.terms.indexOf(t) !== -1) return;
-        if (jzState.terms.length >= 20) { dropped++; return; }
+      /* the server decides how many terms a search may carry, and says so */
+      var dropped = 0, have = {};
+      jzState.terms.forEach(function (t) { have[t.toLowerCase()] = true; });
+      raw.split(/[,\r\n\t]/).map(function (t) { return t.trim(); }).filter(Boolean).forEach(function (t) {
+        if (have[t.toLowerCase()] === true) return;
+        if (jzState.terms.length >= d.maxTerms) { dropped++; return; }
+        have[t.toLowerCase()] = true;
         jzState.terms.push(t);
       });
-      if (dropped) toast("20 search terms is the maximum — " + dropped + " were not added.", true);
+      if (dropped) toast(jzNum(d.maxTerms) + " search terms is the maximum — " + jzNum(dropped) +
+                         (dropped === 1 ? " was" : " were") + " not added.", true);
       jzReload();
       var again = document.getElementById("jz-q");
       if (again) again.focus();
@@ -6906,6 +6941,11 @@
         jzState.terms.splice(parseInt(b.getAttribute("data-jzterm"), 10), 1);
         jzReload();
       });
+    });
+    var moreTerms = document.getElementById("jz-terms-more");
+    if (moreTerms) moreTerms.addEventListener("click", function () {
+      jzState.allTerms = !jzState.allTerms;
+      jzReload(false);
     });
     var clear = document.getElementById("jz-clear");
     if (clear) clear.addEventListener("click", function () { jzState.terms = []; jzReload(); });
