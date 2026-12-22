@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import re
+import threading
 import time
 
 from reportlab.lib.pagesizes import A4
@@ -1591,6 +1592,11 @@ def document_title(title: str) -> str:
         without_supplier_name(clean_text(title, 120)), "name") or "Product Catalogue"
 
 
+#: The cover's font files are read through one position they all share, and
+#: a save is what reads them: two at once damaged each other's lettering.
+_packing_fonts = threading.Lock()
+
+
 class Document:
     """A catalogue being drawn, one page at a time.
 
@@ -1668,7 +1674,8 @@ class Document:
         # it already); it takes no page number, so nothing the contents list or
         # a footer says moves
         back_cover.draw(self.c, self.market)
-        self.c.save()
+        with _packing_fonts:
+            self.c.save()
         pdf = self.buf.getvalue()
         assert_price_free(pdf)
         return pdf
@@ -1923,8 +1930,6 @@ def run(token: str, rows: list[dict], *, market: str, title: str,
 
 
 def spawn(token: str, rows: list[dict], **kw) -> None:
-    import threading
-
     threading.Thread(target=run, args=(token, rows), kwargs=kw, daemon=True).start()
 
 
@@ -1989,6 +1994,9 @@ def _between(data: bytes, opening, closing):
 #: products come to 2 or 3 MB; this is only here so that a file made
 #: to unpack to gigabytes is refused instead of read.
 MAX_TEXT_BYTES = 16 * 1024 * 1024
+#: One stream of it in base-85, which takes thirty times its size to unpack.
+#: A page is a few thousand characters and a font is a few hundred thousand.
+MAX_BASE85 = 2 * 1024 * 1024
 
 
 def _inflate(data: bytes, room: int) -> bytes:
@@ -2023,10 +2031,10 @@ def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
     """
     import base64
 
-    if len(chunk) > 2 * room:                 # nothing packs to twice its size
-        raise CatalogueError("the document is too large to check")
     body = chunk.strip()
     if body.startswith(b"Gb") or body.endswith(b"~>"):
+        if len(body) > MAX_BASE85:
+            raise CatalogueError("the document is too large to check")
         try:
             body = base64.a85decode(body.split(b"~>")[0], adobe=False)
         except Exception:
@@ -2113,7 +2121,7 @@ def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
         if _NOT_TEXT.search(head):
             continue
         chunk = _decode_stream(data, room)
-        room -= len(chunk)
+        room -= len(chunk) + 64               # one with nothing in it takes time too
         for _, block in _between(chunk, *_TEXT_BLOCK):
             for piece in _strings(block):
                 body = piece.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\")

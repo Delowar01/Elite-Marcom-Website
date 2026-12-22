@@ -397,11 +397,11 @@ def fit_rich(text: str, most: int) -> str:
 
 def clean_stored(key: str, value: str) -> str:
     """What a field's text goes through before it is stored, whether it was
-    typed or came back in a backup: the whitelist, and the longest a text may
-    be. Running it twice changes nothing."""
+    typed or came back in a backup: the whitelist, which can make it longer
+    than it may be. Running it twice changes nothing."""
     if "<" in value and not key.startswith("seo."):
         return fit_rich(value, MAX_STORED_TEXT)
-    return value[:MAX_STORED_TEXT]
+    return value
 
 
 _RICH_MARKER = re.compile(r"<(strong|em|b|i|u|br|ul|ol|li|a)\b", re.IGNORECASE)

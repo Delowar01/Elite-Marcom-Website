@@ -362,7 +362,8 @@ def test_an_unknown_quantity_never_leaves_the_server(states, photos):
     index = client.get(share["url"] + "/index.json")
     product = client.get(share["url"] + "/p/0.json")
     for res in (index, product):
-        assert "77" not in res.text, res.text
+        # as a number of its own: the time it was shared can hold the same digits
+        assert not re.search(r"(?<!\d)77(?!\d)", res.text), res.text
     assert "qty" not in product.json()["product"]
     assert "qty" not in index.json()["items"][0]
 

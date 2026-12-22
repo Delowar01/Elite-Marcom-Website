@@ -41,6 +41,7 @@ from __future__ import annotations
 import io
 import pathlib
 import re
+import threading
 
 from reportlab.lib.colors import Color, HexColor
 from reportlab.lib.units import mm
@@ -103,20 +104,22 @@ _FALLBACK = {REGULAR: "Helvetica", MEDIUM: "Helvetica", SEMIBOLD: "Helvetica-Bol
 _FONT_FILES = {REGULAR: "Poppins-Regular.ttf", MEDIUM: "Poppins-Medium.ttf",
                SEMIBOLD: "Poppins-SemiBold.ttf"}
 _registered: dict[str, bool] = {}
+_registering = threading.Lock()
 
 
 def fonts_ready() -> bool:
     """Whether the cover can set in Poppins. Registration is attempted once
     per process and remembered either way."""
-    if not _registered:
-        for name, file in _FONT_FILES.items():
-            path = FONT_DIR / file
-            try:
-                pdfmetrics.registerFont(TTFont(name, str(path)))
-                _registered[name] = True
-            except Exception:
-                _registered[name] = False
-    return all(_registered.values())
+    with _registering:                        # another catalogue may be half way through it
+        if not _registered:
+            for name, file in _FONT_FILES.items():
+                path = FONT_DIR / file
+                try:
+                    pdfmetrics.registerFont(TTFont(name, str(path)))
+                    _registered[name] = True
+                except Exception:
+                    _registered[name] = False
+        return all(_registered.values())
 
 
 def font(name: str) -> str:

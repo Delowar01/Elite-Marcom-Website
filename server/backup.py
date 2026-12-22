@@ -80,7 +80,10 @@ MAX_MEMBERS = 50_000
 #: products is well under 2 MB and about 50,000 values.
 MAX_DATA_BYTES = 64 * MB
 #: what the documents in one backup may unpack to while they are read for
-#: prices: a hundred catalogues of 500 products, or thousands of usual ones
+#: prices: this, and eight times their own size. A real one says at most its
+#: own size over again without any picture in it, so the number of shares
+#: never decides whether they come back; only a file made to unpack to a
+#: thousand times its size runs out
 MAX_DOCUMENT_TEXT = 256 * MB
 MAX_DATA_VALUES = 5_000_000
 #: and this is how much of it goes into one file before the next is started
@@ -587,7 +590,10 @@ class _Documents:
     """
 
     def __init__(self, members: dict[str, list]):
-        self.members, self.room = members, MAX_DOCUMENT_TEXT
+        self.members = members
+        self.room = MAX_DOCUMENT_TEXT + 8 * sum(
+            z.getinfo(part).file_size for name, pieces in members.items()
+            if name.startswith("catalogue-shares/") for z, part in pieces)
 
     def __contains__(self, name: str) -> bool:
         from . import catalogue

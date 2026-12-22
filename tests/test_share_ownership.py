@@ -236,8 +236,9 @@ def test_a_restored_document_that_states_a_price_is_not_published(stores):
     b"%PDF-1.4 " + (b"1 0 obj << >>stream\n" + zlib.compress(b"\0" * 60_000_000) + b"\nendstream\n") * 40,
     b"%PDF-1.4 " + (b"1 0 obj << >>stream\n" + zlib.compress(b"\0" * 60_000_000)[:-9] + b"\nendstream\n") * 60,
     b"%PDF-1.4 1 0 obj << >>stream\n" + zlib.compress(b"BT (" + b"\\(" * 3_000_000 + b" ET") + b"\nendstream",
+    b"%PDF-1.4 " + b">>stream\nendstream" * 5_000_000,
 ], ids=["never closed", "a block never closed", "unpacks to gigabytes", "gigabytes that are cut short",
-        "a string of brackets never closed"])
+        "a string of brackets never closed", "a million streams with nothing in them"])
 def test_a_document_made_to_waste_time_does_not(stores, body):
     began = time.monotonic()
     backup.restore(archive([("catalogue-shares/share-7.pdf", body)],
@@ -247,6 +248,19 @@ def test_a_document_made_to_waste_time_does_not(stores, body):
 
 def page(text: bytes) -> bytes:
     return b"%PDF-1.4 1 0 obj << >>stream\n" + text + b"\nendstream"
+
+
+def test_a_long_text_in_the_old_packing_does_not_fill_the_memory():
+    import tracemalloc
+
+    body = b"Gb" + b"5" * 6_000_000 + b"~>"
+    tracemalloc.start()
+    try:
+        with pytest.raises(cat.CatalogueError, match="too large"):
+            cat.extract_text(page(body))
+        assert tracemalloc.get_traced_memory()[1] < 8 * len(body)
+    finally:
+        tracemalloc.stop()
 
 
 @pytest.mark.parametrize("inside", [b"x" * 2_000_000, b"\\(" * 500_000, b"\\(" * 500_000 + b")"],
@@ -276,23 +290,37 @@ def test_the_limit_is_well_above_the_longest_catalogue_and_not_far_above():
     assert 12 * 1024 * 1024 <= cat.MAX_TEXT_BYTES <= 32 * 1024 * 1024
 
 
-def test_all_documents_of_a_backup_share_one_allowance(stores, monkeypatch):
-    """Each has its own limit as well; a thousand small files that each
-    unpack to that would hold every save up for as long."""
-    from server import backup as b
-
+def many(text: bytes, total: int = 5) -> bytes:
     rows = [share_row(id=n, token_hash=cs.hash_token(str(n) * 22), pdf_file=f"share-{n}.pdf")
-            for n in range(1, 6)]
-    documents = [(f"catalogue-shares/share-{n}.pdf", page(zlib.compress(b"BT (Bottle) Tj ET " * 1000)))
-                 for n in range(1, 6)]
-    assert b.restore(archive(documents, catalogueShares=rows), "test")["refused"] == 0
-    monkeypatch.setattr(b, "MAX_DOCUMENT_TEXT", 60_000)              # three of them
-    info = b.restore(archive(documents, catalogueShares=rows), "test")
-    assert info["refused"] == 4 and len(documents_with_a_link()) == 3 and len(cs.listing()) == 5
+            for n in range(1, total + 1)]
+    return archive([(f"catalogue-shares/share-{n}.pdf", page(text)) for n in range(1, total + 1)],
+                   catalogueShares=rows)
 
 
 def documents_with_a_link() -> list:
     return [s for s in cs.listing() if s["pdfBytes"]]
+
+
+def test_small_files_that_unpack_to_a_lot_share_one_allowance(stores, monkeypatch):
+    """Each has its own limit as well; a thousand of them that each unpack to
+    that would hold every save up for as long."""
+    blown_up = many(zlib.compress(b"BT (Bottle) Tj ET " * 10_000))
+    assert backup.restore(blown_up, "test")["refused"] == 0
+    monkeypatch.setattr(backup, "MAX_DOCUMENT_TEXT", 500_000)        # two and a half of them
+    info = backup.restore(blown_up, "test")
+    assert info["refused"] == 6 and len(documents_with_a_link()) == 2 and len(cs.listing()) == 5
+
+
+def test_a_backup_is_never_too_long_for_its_own_documents(stores, monkeypatch):
+    """Eighty catalogues of 500 products came back with sixty-nine documents.
+    What a real one says is in proportion to its size, however many there are."""
+    import random
+
+    words = random.Random(1)
+    real = zlib.compress(b"".join(b"BT (%x) Tj ET " % words.getrandbits(64) for _ in range(2_000)))
+    monkeypatch.setattr(backup, "MAX_DOCUMENT_TEXT", 0)
+    assert backup.restore(many(real, 9), "test")["refused"] == 0
+    assert len(documents_with_a_link()) == 9
 
 
 def test_a_document_no_share_asks_for_is_not_even_read(stores, monkeypatch):
@@ -300,7 +328,8 @@ def test_a_document_no_share_asks_for_is_not_even_read(stores, monkeypatch):
     real = cat.assert_price_free
     monkeypatch.setattr(cat, "assert_price_free", lambda pdf, *a: read.append(pdf) or real(pdf, *a))
     info = backup.restore(archive(
-        [("catalogue-shares/share-7.pdf", MINE), ("catalogue-shares/share-9.pdf", THEIRS)],
+        [("catalogue-shares/share-7.pdf", MINE), ("catalogue-shares/share-8.pdf", THEIRS),
+         ("catalogue-shares/share-9.pdf", THEIRS)],
         catalogueShares=[share_row(), second(allow_pdf=0)]), "test")
     assert read == [MINE] and documents() == {SEVEN: MINE}
     assert info["refused"] >= 1

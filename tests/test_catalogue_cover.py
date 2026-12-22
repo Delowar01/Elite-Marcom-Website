@@ -408,3 +408,57 @@ def test_catalogues_that_start_together_do_not_share_a_half_read_picture():
         exports._LOGO_CACHE.clear()
         with ThreadPoolExecutor(8) as pool:
             assert len(set(pool.map(draw, range(8)))) == 1
+
+
+def test_two_catalogues_never_pack_the_cover_fonts_at_once(monkeypatch):
+    """The library reads a font through one shared position. Two at once moved
+    it under each other, and the cover came out with damaged letters, or the
+    catalogue failed."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from reportlab.pdfbase.ttfonts import TTFontFile
+
+    real, inside, most, count = TTFontFile.makeSubset, [], [], threading.Lock()
+
+    def watched(self, subset):
+        with count:
+            inside.append(1)
+            most.append(len(inside))
+        try:
+            time.sleep(0.02)
+            return real(self, subset)
+        finally:
+            with count:
+                inside.pop()
+
+    monkeypatch.setattr(TTFontFile, "makeSubset", watched)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: one_product_pdf(count=1), range(4)))
+    assert most and max(most) == 1
+
+
+def test_the_first_catalogues_after_a_start_all_get_the_approved_typeface(monkeypatch):
+    """The second one found the fonts half loaded and was set in Helvetica."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    real, loaded = cover.TTFont, []
+
+    def slow(name, path):
+        time.sleep(0.05)
+        loaded.append(name)
+        return real(name, path)
+
+    monkeypatch.setattr(cover, "TTFont", slow)
+    monkeypatch.setattr(cover, "_registered", {})
+    names = [cover.SEMIBOLD, cover.REGULAR, cover.MEDIUM, cover.SEMIBOLD]
+
+    def ask(n):
+        time.sleep(0.03 * n)
+        return cover.font(names[n])
+
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(ask, range(4))) == names
+    assert sorted(loaded) == sorted(cover._FONT_FILES), "and each file is loaded once"

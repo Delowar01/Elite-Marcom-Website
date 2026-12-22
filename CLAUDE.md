@@ -681,6 +681,10 @@ documentation). Non-negotiable rules from it:
     after the last character too — which is why a right-aligned string is
     measured with its trailing space included and `Saudi Arabia · KSA` ends
     0.38 mm short of 194. `draw_tracked` always puts the char space back.
+  - **One document packs its fonts at a time** (`catalogue._packing_fonts`,
+    `cover._registering`). The font files are shared by every catalogue in the
+    process and are read through one position: two saves at once gave a cover
+    with damaged letters, or no catalogue at all.
   - Poppins 400/500/600 are registered from `server/data/fonts`. They are
     the first embedded fonts this application ships; the standard 14 are
     still what every other page uses. If the files go missing the cover sets
@@ -823,7 +827,9 @@ documentation). Non-negotiable rules from it:
     catalogue of 500 with every field full comes to 6). It reads a file
     somebody uploaded, so keep it to one pass: no pattern with a `.*?` or a
     repeated group over a whole stream. Only a document its own share asks
-    for is read, and all of a backup's share `MAX_DOCUMENT_TEXT`.
+    for is read, and all of a backup's share `MAX_DOCUMENT_TEXT` **and eight
+    times their own size**: a fixed amount alone took the documents of a
+    backup with more than seventy long catalogues.
   - **What a visitor may read is a list, not whatever is stored.** The public
     routes send `SNAPSHOT_FIELDS`, `PRODUCT_FIELDS` and `SPEC_LABELS` and
     nothing else, and the price check reads the record again on the way out. A
