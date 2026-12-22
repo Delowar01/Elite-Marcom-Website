@@ -49,6 +49,15 @@ def put_shares(rows: list[dict], assets: list[dict] = ()) -> None:
     cs.forget_all()
 
 
+def carried() -> tuple[list[dict], list]:
+    """(the share rows a backup would hold, the documents that go with them)."""
+    from server import adminauth as aa
+    from server import catalogue_share as cs
+
+    shares = cs.Carried()
+    return list(shares.shares(aa._connect())), shares.pdfs
+
+
 def drawn(*lines: str) -> bytes:
     """A real one-page document with these lines printed on it."""
     from reportlab.pdfgen.canvas import Canvas

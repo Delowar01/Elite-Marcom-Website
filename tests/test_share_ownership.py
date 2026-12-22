@@ -22,7 +22,7 @@ from server import adminauth as aa
 from server import backup, catalogue as cat, catalogue_share as cs
 from server.main import app
 
-from tests.backup_helpers import drawn, put_shares
+from tests.backup_helpers import carried, drawn, put_shares
 from tests.test_backup_restore import (TOKEN, archive, share_row, signed_in,  # noqa: F401
                                        stores)
 
@@ -138,8 +138,8 @@ def test_one_catalogue_cannot_download_revoke_carry_or_sweep_away_anothers(two):
         (cs.pdf_dir() / name).write_bytes(THEIRS)
         assert pdf(TOKEN).status_code == 404
 
-        carried = {r["id"]: r["pdf_file"] for r in cs.backup_state(*cs.stored())["shares"]}
-        assert carried == {7: "", 8: "share-8.pdf"}
+        names = {r["id"]: r["pdf_file"] for r in carried()[0]}
+        assert names == {7: "", 8: "share-8.pdf"}
 
         put_in_database(7, expires_at=5)
         cs.cleanup()

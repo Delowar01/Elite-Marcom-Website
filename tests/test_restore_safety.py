@@ -398,10 +398,10 @@ def test_the_website_does_not_wait_while_files_are_moved_or_read(stores, monkeyp
     put_shares([share_row(pdf_file="")])
     free_during(backup._Swap, "put")
     free_during(backup, "_sync")
-    free_during(cs, "_parse_snapshot")
+    free_during(cs, "_loads")                     # reads and judges a whole catalogue
     blob, _ = backup.create()
     backup.restore(blob, "test")
-    assert {name for name, _ in seen} == {"put", "_sync", "_parse_snapshot"}
+    assert {name for name, _ in seen} == {"put", "_sync", "_loads"}
     assert [name for name, free in seen if not free] == []
 
 

@@ -241,6 +241,13 @@
         "things stand; sending the same files once more is safe.", true);
     });
   }
+  /* A backup from before some part of the panel says nothing about it, and a
+     restore leaves that part as it is. Said before and after. */
+  function leftAlone(d) {
+    return (d.leftAlone || []).length ? " The backup says nothing about: " +
+      d.leftAlone.join(", ") + ". They stay as they are." : "";
+  }
+
   function backupRow(b) {
     var n = b.parts.length;
     return '<div class="admin-inline-note" style="margin-top:12px;"><p>Backup of ' + esc(when(b.createdAt)) +
@@ -5465,7 +5472,7 @@
           '<div class="full" id="rs-preview" aria-live="polite"></div>' +
           '<div class="full admin-actions"><button class="btn btn--ghost btn--small" type="button" id="rs-check">Check file</button>' +
           '<button class="btn btn--ghost btn--small" type="submit">Restore</button>' +
-          '<span class="admin-inline-note">Restoring replaces current content, design and settings. Admin accounts and customer requests are untouched.</span></div></form></div>' +
+          '<span class="admin-inline-note">Restoring replaces current content, design and settings. A part of the panel that is newer than the backup stays as it is. Admin accounts and customer requests are untouched.</span></div></form></div>' +
 
           '<div class="admin-panel"><h2>Scheduled publishing</h2>' +
           '<p class="admin-inline-note" style="margin-bottom:12px;">' +
@@ -5539,7 +5546,7 @@
                 (m.parts > 1 ? "File " + esc(m.part) + " of " + esc(m.parts) + " of the backup" : "Backup") +
                 " from <b>" + esc(m.createdAtHuman) + "</b> — " + esc(c.content) + " content entries, " +
                 esc(c.designs) + " design records, " + esc(c.rentals) + " rental items, " +
-                esc(c.media) + " media files.</p>");
+                esc(c.media) + " media files." + esc(leftAlone(r2.data)) + "</p>");
               return true;
             });
           });
@@ -5566,7 +5573,7 @@
               }
               var refused = r2.data.refused || 0;
               toast("Backup restored — review the pages, then publish." + (refused
-                ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " left out: not something the panel could have saved." : ""));
+                ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " left out: not something the panel could have saved." : "") + leftAlone(r2.data));
               views.operations();
               return false;
             });

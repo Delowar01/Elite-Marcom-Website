@@ -1055,12 +1055,16 @@ def rentals_reset() -> bool:
         return False
 
 
-def rentals_file(products: list[dict]) -> bytes:
-    return json.dumps({"products": products}, ensure_ascii=False, indent=1).encode("utf-8")
+def rentals_file(products):
+    """The inventory's file, in pieces: a line for every item."""
+    yield b'{"products": ['
+    for n, item in enumerate(products):
+        yield (b",\n " if n else b"\n ") + json.dumps(item, ensure_ascii=False).encode("utf-8")
+    yield b"\n]}\n"
 
 
 def _write_rentals(products: list[dict]) -> None:
     RENTAL_RUNTIME.parent.mkdir(parents=True, exist_ok=True)
     tmp = RENTAL_RUNTIME.with_suffix(".tmp")
-    tmp.write_bytes(rentals_file(products))
+    tmp.write_bytes(b"".join(rentals_file(products)))
     tmp.replace(RENTAL_RUNTIME)

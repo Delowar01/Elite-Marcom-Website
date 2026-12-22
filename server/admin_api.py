@@ -2887,11 +2887,11 @@ async def admin_backup_restore(request: Request, file: UploadFile = File(...),
     if confirm != "RESTORE":
         raise HTTPException(status_code=400,
                             detail='Type RESTORE to confirm — this replaces the current content.')
-    blob = await file.read()
     try:
         # on a worker thread: unpacking a media library takes seconds, and the
-        # website goes on answering meanwhile
-        info = await run_in_threadpool(backup.restore, blob, session["email"])
+        # website goes on answering meanwhile. The file itself and not its
+        # bytes: the upload is on the disk by now, and can be eighty megabytes
+        info = await run_in_threadpool(backup.restore, file.file, session["email"])
     except backup.BackupError as exc:
         aa.audit(session, "backup.restore_refused", "operations",
                  {"reason": str(exc)}, _ip_hash(request))
@@ -2902,7 +2902,7 @@ async def admin_backup_restore(request: Request, file: UploadFile = File(...),
         return info
     aa.audit(session, "backup.restored", "operations",
              {"counts": info["counts"], "files": info["restoredFiles"],
-              "refused": info["refused"]}, _ip_hash(request))
+              "refused": info["refused"], "untouched": info["untouched"]}, _ip_hash(request))
     return info
 
 
@@ -2914,7 +2914,7 @@ async def admin_backup_inspect(request: Request, file: UploadFile = File(...),
     from . import backup
 
     try:
-        return await run_in_threadpool(backup.inspect, await file.read())
+        return await run_in_threadpool(backup.inspect, file.file)
     except backup.BackupError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

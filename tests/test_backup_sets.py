@@ -207,7 +207,6 @@ def test_one_file_larger_than_a_whole_part_is_cut_and_joined(stores, small):
 def test_more_text_than_one_part_may_hold_is_spread_over_several(stores, small, monkeypatch):
     """Enough live catalogues of five hundred products would have made a
     backup whose text alone was over the restore's limit."""
-    monkeypatch.setattr(backup, "MAX_DATA_BYTES", 60_000)
     monkeypatch.setattr(backup, "DATA_PART_BYTES", 40_000)
     rows = [share_row(id=n, token_hash=cs.hash_token(str(n)), pdf_file="", allow_pdf=0,
                       snapshot=json.dumps({"products": [{"name": "Bottle", "desc": "x" * 9_000}]}))

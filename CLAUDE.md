@@ -1268,7 +1268,24 @@ documentation). Non-negotiable rules from it:
     code a restore uses. Files are uploaded one at a time, in any order, and
     nothing changes until the last is there. **Never leave something out to
     make a backup fit.** The upload is multipart, so a proxy limit has to be
-    above 80 MB, not equal to it: `client_max_body_size 110m`.
+    above 80 MB, not equal to it: `client_max_body_size 110m`. A backup of a
+    hundred full catalogues takes half a minute at half a CPU, to make and to
+    restore, so the proxy has to wait for it: `proxy_read_timeout 300s`.
+  - **It has to fit the server it runs on**: a process with 512 MB of memory
+    and half a CPU, on a disk it shares with other systems. So a backup is
+    never in memory whole, on the way out or in. Rows are read (`_rows`),
+    judged (`_Plan`) and put aside on the disk (`_Stage`) one at a time, files
+    go in pieces, and an upload is handed on as the open file: never
+    `await file.read()` one. **Limits are for all the files of a backup
+    together** (`_open_set`, `_hold`): 2 GB (`EM_BACKUP_MAX_MB`), 256 MB of
+    text, 50,000 files, 200,000 rows. One row may be `MAX_ROW` long with
+    `MAX_ROW_STRUCTURE` of it outside its strings, because it is the values and
+    not the bytes that take the memory. `_check_room` leaves a twentieth of the
+    disk free, five GB at most, and asks before anything is written: when a
+    backup is made, when a file of one is kept, and when a restore starts.
+    `create_set` answers to the same limits. Measured under 512 MB and half a
+    CPU: 120 catalogues of 500 products, 124 MB of memory to make and 82 MB to
+    restore; a set of 1.6 GB, 128 MB; the worst file that could be made, 252 MB.
   - **Nothing in it is trusted** — not a member name and not a row. `_load`
     checks the size, the expanded size, the checksums and the shape;
     `_plan_files` gives every member a place through `_under` (or refuses it)
@@ -1289,9 +1306,22 @@ documentation). Non-negotiable rules from it:
     (`catalogue_share.pdf_path`, `media.override_name_ok`,
     `content.page_slug_ok`), because a row can arrive by restore. What was
     refused is counted (`refused`), shown in the panel and audited.
-  - **Absent and empty are different answers.** No `rentals` key is a backup
-    from before the panel owned them and leaves the inventory alone; `[]` is an
-    inventory somebody emptied and empties it. The same holds for every list.
+  - **Absent, empty and incomplete are three different answers.** A list that
+    is there replaces what is on the server; there and `[]`, it empties it. One
+    that is absent, or `null`, is from before that part of the panel, and the
+    table is not touched (`_LATER`; the panel and the audit name what was left
+    alone). `content`, `designs`, `settings` and `media` were in every backup
+    since the first (`_ALWAYS`), so a file without one of those is not a whole
+    backup and is refused before anything changes. A new list belongs in
+    `_LATER`, and `_write_rows` is the only place that deletes: nothing outside
+    `plan.counts`. Several files are judged together, so a list may be in any of
+    them. When `customPages` is absent, the words and the design of the pages
+    here stay with them, because a page without either is an empty page at a
+    live address. Settings go back one by one, by name, so `[]` clears none.
+    The three vacancies that shipped with the website are put in a **new**
+    table only: an emptied list used to fill itself again, published.
+    `tests/test_restore_preserves.py` has a case for every list and for every
+    version of the format.
   - **A restore is not atomic, and nothing may say it is.** It runs alone
     (`server/maintenance.py`: a lock that holds between processes and that the
     operating system drops when one dies), and saves in the panel answer 503

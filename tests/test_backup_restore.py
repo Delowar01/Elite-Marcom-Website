@@ -24,7 +24,7 @@ from server import analytics, backup, catalogue_share as cs
 from server import config, content, media, security
 from server.main import app
 
-from tests.backup_helpers import GLB, PNG, WEBP, asset_name, photo, put_shares
+from tests.backup_helpers import GLB, PNG, WEBP, asset_name, carried, photo, put_shares
 
 PASSWORD = "correct-horse-battery"
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path d="M0 0h9v9z"/></svg>'
@@ -56,7 +56,15 @@ def stores(tmp_path, monkeypatch):
             del local.conn
 
 
-def archive(members=(), manifest=None, **data) -> bytes:
+#: the lists every backup has, and nothing in them
+NOTHING = {"content": [], "designs": [], "settings": [], "media": []}
+
+
+def archive(members=(), manifest=None, bare=False, **data) -> bytes:
+    """A backup holding `data`, and nothing in the lists every backup has
+    unless `data` says so; `bare` leaves even those to `data`."""
+    if not bare:
+        data = {**NOTHING, **data}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("manifest.json", json.dumps(
@@ -201,7 +209,7 @@ def test_a_share_row_already_in_the_database_cannot_reach_out_either(stores):
         aa._connect().execute("UPDATE catalogue_shares SET pdf_file=?", (str(secret),))
         aa._connect().commit()
     assert TestClient(app).get(f"/catalogue/{TOKEN}/pdf").status_code == 404
-    assert str(secret) not in json.dumps([str(p) for p in cs.backup_state(*cs.stored())["pdfs"]])
+    assert str(secret) not in json.dumps([str(p) for p in carried()[1]])
     cs.revoke(7, "test")
     assert secret.read_text() == "KEY=1"
 
@@ -448,8 +456,8 @@ def test_only_the_compression_this_panel_writes_is_read(stores):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", method) as z:
             z.writestr("manifest.json", json.dumps({"version": 1}))
-            z.writestr("data.json", "{}")
-        with pytest.raises(backup.BackupError):
+            z.writestr("data.json", json.dumps(NOTHING))
+        with pytest.raises(backup.BackupError, match="not a valid"):
             backup.inspect(buf.getvalue())
 
 
@@ -466,8 +474,9 @@ def test_a_member_is_never_unpacked_past_the_size_it_declares(stores):
     name, crc = b"manifest.json", zlib.crc32(first)
     local = struct.pack("<4s5H3I2H", b"PK\3\4", 20, 0, 8, 0, 33, crc, len(packed), len(first),
                         len(name), 0) + name + packed
-    data = b"{}"
-    second = struct.pack("<4s5H3I2H", b"PK\3\4", 20, 0, 0, 0, 33, zlib.crc32(data), 2, 2, 9, 0) \
+    data = json.dumps(NOTHING).encode()
+    size = len(data)
+    second = struct.pack("<4s5H3I2H", b"PK\3\4", 20, 0, 0, 0, 33, zlib.crc32(data), size, size, 9, 0) \
         + b"data.json" + data
 
     def entry(method, body_crc, size, full, label, offset):
@@ -475,7 +484,7 @@ def test_a_member_is_never_unpacked_past_the_size_it_declares(stores):
                            len(label), 0, 0, 0, 0, 0, offset) + label
 
     index = entry(8, crc, len(packed), len(first), name, 0) \
-        + entry(0, zlib.crc32(data), 2, 2, b"data.json", len(local))
+        + entry(0, zlib.crc32(data), size, size, b"data.json", len(local))
     blob = local + second + index + struct.pack(
         "<4s4H2IH", b"PK\5\6", 0, 0, 2, 2, len(index), len(local) + len(second), 0)
     tracemalloc.start()
@@ -488,13 +497,12 @@ def test_a_member_is_never_unpacked_past_the_size_it_declares(stores):
 
 
 def test_the_text_of_a_backup_has_its_own_limits(stores, monkeypatch):
-    monkeypatch.setattr(backup, "MAX_DATA_BYTES", 1000)
-    with pytest.raises(backup.BackupError, match="too large"):
-        backup.inspect(archive(x="a" * 2000))
-    monkeypatch.undo()
-    monkeypatch.setattr(backup, "MAX_DATA_VALUES", 1000)
-    with pytest.raises(backup.BackupError, match="too large"):
-        backup.inspect(archive(x=[{}] * 2000))
+    for name, data in (("MAX_SET_DATA_BYTES", {"x": "a" * 2000}), ("MAX_SET_ROWS", {"x": [{}] * 2000})):
+        with monkeypatch.context() as limited:
+            limited.setattr(backup, name, 1000)
+            with pytest.raises(backup.BackupError, match="too large"):
+                backup.inspect(archive(**data))
+        assert backup.inspect(archive(**data))
 
 
 # ---------------- a link planted in a store ----------------
@@ -522,12 +530,12 @@ def test_a_damaged_archive_is_noticed_before_anything_is_written(stores):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         z.writestr("manifest.json", json.dumps({"version": 1}))
-        z.writestr("data.json", "{}")
+        z.writestr("data.json", json.dumps(NOTHING))
         z.writestr("overrides/assets/logo.svg", SVG)
         z.writestr("media/0123456789abcdef.webp", body)
     blob = bytearray(buf.getvalue())
     blob[blob.index(body) + 100] ^= 0xFF
-    with pytest.raises(backup.BackupError):
+    with pytest.raises(backup.BackupError, match="damaged"):
         backup.restore(bytes(blob), "test")
     assert content_rows() == ["Kept"]
     assert media.override_for("assets/logo.svg") is None

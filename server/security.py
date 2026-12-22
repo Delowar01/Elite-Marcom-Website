@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 import threading
 import time
@@ -28,6 +29,13 @@ def inside(base: Path, path: Path) -> bool:
         return base.resolve() in path.resolve().parents
     except (OSError, ValueError, RuntimeError):      # a loop, or a NUL byte
         return False
+
+
+def json_structure(text: str) -> int:
+    """How much of a JSON text is not inside a string, which is what decides
+    the room its values take once it is read. In a few passes over the text and
+    no parsing, so it can be asked first."""
+    return len(re.sub(r'"[^"]*"?', "", text.replace("\\\\", "").replace('\\"', "")))
 
 
 ALLOWED_FORMS = {

@@ -19,6 +19,10 @@ IS_PROD = ENV == "production"
 
 RUNTIME_DIR = Path(os.environ.get("EM_RUNTIME_DIR", str(BASE_DIR / "runtime"))).resolve()
 
+# What one backup may take on the disk, all its files together. A restore needs
+# about twice this for a moment, and the disk is shared with other systems.
+BACKUP_MAX_BYTES = int(os.environ.get("EM_BACKUP_MAX_MB", "2048")) * 1024 * 1024
+
 # ---------------- Google Analytics 4 reporting (read-only, server side) ----------------
 # The website's GA4 *tag* is configured in the admin panel (analytics.ga4Id) and
 # loaded once by public/js/insights.js. These two are for reading reports back

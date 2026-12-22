@@ -234,31 +234,46 @@ def _conn():
 
 
 def _ensure() -> None:
+    """The tables, and in a new one the roles that shipped with the website.
+    Only in a new one: a list somebody has emptied, in the panel or by
+    restoring a backup of an empty one, is an empty list."""
     from . import adminauth as aa
 
     with aa._lock:
         conn = aa._connect()
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS job_posts (
-                id TEXT PRIMARY KEY,
-                slug TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'draft',
-                data TEXT NOT NULL DEFAULT '{}',
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                published_at INTEGER,
-                updated_by TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS job_slugs (
-                slug TEXT PRIMARY KEY,
-                job_id TEXT NOT NULL,
-                moved_at INTEGER NOT NULL
-            );
-        """)
-        conn.commit()
-        if conn.execute("SELECT COUNT(*) FROM job_posts").fetchone()[0] == 0:
-            _seed(conn)
+
+        def there() -> bool:
+            return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='job_posts'").fetchone())
+
+        if there():
+            return
+        conn.execute("BEGIN IMMEDIATE")           # all of it or none of it
+        try:
+            if not there():                       # another process was as quick
+                conn.execute("""
+                    CREATE TABLE job_posts (
+                        id TEXT PRIMARY KEY,
+                        slug TEXT NOT NULL UNIQUE,
+                        status TEXT NOT NULL DEFAULT 'draft',
+                        data TEXT NOT NULL DEFAULT '{}',
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        published_at INTEGER,
+                        updated_by TEXT NOT NULL DEFAULT ''
+                    )""")
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS job_slugs (
+                        slug TEXT PRIMARY KEY,
+                        job_id TEXT NOT NULL,
+                        moved_at INTEGER NOT NULL
+                    )""")
+                _seed(conn)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
 
 def _seed(conn) -> None:
@@ -295,7 +310,6 @@ def _seed(conn) -> None:
             (slug, slug, "published" if published else "draft",
              json.dumps(data, ensure_ascii=False), int(old.get("sortOrder") or i + 1),
              now, now, now if published else None, "seed"))
-    conn.commit()
 
 
 def _employment_from(value: str) -> str:
