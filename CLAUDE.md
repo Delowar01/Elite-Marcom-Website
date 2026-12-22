@@ -1153,23 +1153,43 @@ documentation). Non-negotiable rules from it:
   six customer templates are edited in the admin Email screen. Sending is a
   durable outbox: the request only enqueues (unique per reference+kind), and a
   startup worker drains it with backoff — never a post-response thread.
-- **A picture's size is read before it is decoded** (`media._open_image`):
-  a photograph of 48 megapixels took 370 MB of the 512 there are. The limit
-  depends on the kind (`MOST_PIXELS`), an ordinary JPEG above it is decoded no
-  larger than it has to be, and `_encode` makes no copy. Ordinary is what
-  libjpeg can decode in one pass (`_in_one_pass`): of any other it keeps the
-  whole picture, whatever size it is asked for. `MOST_PASSES` counts up to the
-  end of the picture only, because a phone may put a film behind it. Pillow
-  calls many phones' JPEGs `MPO`, so ask `_sniff` what a file is and not
-  `im.format`.
+- **A file somebody sent is read by a process of its own** (`server/apart.py`):
+  a picture (`server/pictures.py`) and a workbook (`rental_import._reader`).
+  Pillow and openpyxl take what a file asks for, and limits for what it may
+  hold were got round every time: 1.4 MB of EXIF, 8 KB of empty styles. So
+  neither runs in the website. The process has so much memory
+  (`pictures.MAX_MEMORY` 300 MB, `SHEET_MAX_MEMORY` 160), time and room to
+  write; whatever goes wrong ends with it, and it marks itself as the first to
+  go if memory runs out. **One at a time**, whoever asks
+  (`memory.one_at_a_time`), because the website and one of them are what there
+  is room for in 512 MB. Only `_TOO_MUCH`, a signal and the timeout are the
+  file's fault; for anything else the panel says that it cannot be read just
+  now. Windows has only the time limit. `server/pictures.py` needs next to
+  nothing of the server, because the process loads it for every picture: keep
+  it so. Never `Image.open` an upload anywhere else; the logo of the documents,
+  which every PDF opens, goes through it out of a backup as well.
+- **How large a picture may be** is known before it is decoded and depends on
+  the kind (`MOST_PIXELS`); an ordinary JPEG above it, as a phone's 48
+  megapixels, is decoded at half its size. The limit of the memory is what the
+  largest honest ones need (285 MB), so measure before you change either.
+  Everything is kept at 2560 pixels at most (`LIBRARY_MAX_DIM`), artwork of the
+  site as well. What comes out of an ordinary picture has to stay the same byte
+  for byte, because its name in the library is what is in it. Pillow calls many
+  phones' JPEGs `MPO`: ask `pictures.sniff` what a file is and not `im.format`.
+- **Of large requests two are in memory at a time** (`main._answered`): all of
+  one is, until it is answered, and seventy of 8 MB from anybody at all ended
+  the server. Above `LARGE_BODY_BYTES` (64 KB) a request waits for its turn, up
+  to `TURN_S`, and is then told to try again (503); visitors have two of their
+  own, so they cannot keep the panel from saving. More than 256 KB is taken from
+  a visitor only by the two forms with a file (`PUBLIC_UPLOAD_PATHS`): add a new
+  one there. The proxy has to take a request in whole before it passes it on,
+  which nginx does unless `proxy_request_buffering` is off.
 - **An uploaded file is stored on a worker thread** (`admin_api._stored`: the
   library, site artwork, the logo and favicon, the 3D model), because a
   visitor waited five seconds while three people uploaded photographs. One at
   a time: the others wait on the event loop, not on one of the threads the
   website needs. The thread holds `maintenance.writing()` itself and gives its
-  memory back. `memory.one_at_a_time` is held while a picture is decoded and
-  while the process that reads a workbook runs, whoever asks: two of those
-  together are more than there is.
+  memory back.
   The website is read meanwhile, so write a file it shows with `media._put`,
   never `write_bytes`; a library file and its row are changed together, under
   `aa._lock`.
@@ -1276,15 +1296,9 @@ documentation). Non-negotiable rules from it:
   uploaded files stay open until the thread is done, also when the browser is
   gone, and the thread itself holds `maintenance.writing()` while it stores
   pictures. After `CHECK_MAX_S` no further picture is begun, so there is an
-  answer before the proxy gives up. **A file says nothing about the memory it
-  takes**: 8 KB of empty styles, or 16 KB with one picture named a hundred
-  times, took all there is in openpyxl, and one sheet named 50,000 times hours.
-  Rules for what a workbook may hold were got round every time, so openpyxl
-  never runs in the website: a process of its own reads the workbook (`_reader`,
-  `python -m server.rental_import`) with `SHEET_MAX_MEMORY` and `SHEET_MAX_S`,
-  and whatever goes wrong ends with it. Only `_TOO_MUCH`, a signal and the
-  timeout are the workbook's fault; for anything else the panel says that
-  workbooks cannot be read just now. Windows has only the second limit. A
+  answer before the proxy gives up. The workbook is
+  read by a process of its own, as every file somebody sent (`server/apart.py`,
+  above). A picture's address has `IMAGE_URL_TIMEOUT_S` for all of its answer. A
   sheet is read `MAX_COLUMNS` wide whatever it says of itself, and a CSV as a
   stream. An import that stops half way counts the rows it
   did not write as failed and says why. Items are matched on

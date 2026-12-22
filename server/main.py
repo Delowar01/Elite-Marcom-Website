@@ -9,9 +9,11 @@ import asyncio
 import json
 import re
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Literal
 
+import anyio
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -80,41 +82,77 @@ CSP = (
 CSP_FRAMEABLE = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 
-@app.middleware("http")
-async def security_headers(request: Request, call_next):
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        length = request.headers.get("content-length")
-        # everything below is decided on the declared length. A browser always
-        # sends one, and the proxy in front adds one when it buffers
-        if length is None and "transfer-encoding" in request.headers:
-            return JSONResponse({"detail": "Request length required."}, status_code=411)
-        if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
-            allowed = (request.url.path in LARGE_UPLOAD_PATHS
-                       and int(length) <= MAX_LARGE_BODY_BYTES
-                       and admin_api.may_send(request, LARGE_UPLOAD_PATHS[request.url.path]))
-            if not allowed:
-                why = ("Request too large." if request.url.path not in LARGE_UPLOAD_PATHS else
-                       "That is too large to upload, or you are not signed in to do it any more. "
-                       "Reload the page and try again.")
-                return JSONResponse({"detail": why}, status_code=413)
-    if (request.method not in ("GET", "HEAD", "OPTIONS")
-            and request.url.path.startswith("/api/admin/")
-            and request.url.path not in LARGE_UPLOAD_PATHS
-            # whoever is saving makes a restore wait, so not just anybody may
-            and admin_api.current_session(request) is not None):
+#: The forms with a file, which anybody may send. Whatever else comes from
+#: somebody who is not signed in is text, and fifty items with a note each are
+#: a fifth of this.
+PUBLIC_UPLOAD_PATHS = {"/api/careers/applications", "/api/giveaways/enquiries"}
+MAX_PUBLIC_BODY_BYTES = 256 * 1024
+#: A request is in memory until it is answered, and seventy of 8 MB at once were
+#: more than there is. So of those above this size two are taken in at a time,
+#: and two from visitors, who cannot keep the panel from saving that way.
+LARGE_BODY_BYTES = 64 * 1024
+TURN_S = 45                    # then "try again": the proxy gives up after a minute
+MOST_WAITING = 20              # half a megabyte of each has arrived by then
+ARRIVE_S = 120                 # for all of one; behind the proxy it is a moment
+_turns: dict[bool, anyio.CapacityLimiter] = {}
+
+
+async def _answered(request: Request, call_next):
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return await call_next(request)
+    path, length = request.url.path, request.headers.get("content-length")
+    # everything below is decided on the declared length. A browser always
+    # sends one, and the proxy in front adds one when it buffers
+    if "transfer-encoding" in request.headers:
+        return JSONResponse({"detail": "Request length required."}, status_code=411)
+    size = int(length) if length and length.isdigit() else 0
+    # whoever is saving makes a restore wait, so not just anybody may
+    saving = path.startswith("/api/admin/") and admin_api.current_session(request) is not None
+    if path in LARGE_UPLOAD_PATHS:
+        if size > MAX_BODY_BYTES and (size > MAX_LARGE_BODY_BYTES or not admin_api.may_send(
+                request, LARGE_UPLOAD_PATHS[path])):
+            return JSONResponse({"detail": "That is too large to upload, or you are not signed in to do it "
+                                           "any more. Reload the page and try again."}, status_code=413)
+        return await call_next(request)             # they go to the disk, and say themselves that they save
+    if size > (MAX_BODY_BYTES if saving or path in PUBLIC_UPLOAD_PATHS else MAX_PUBLIC_BODY_BYTES):
+        if size <= MAX_BODY_BYTES and path.startswith("/api/admin/"):
+            return JSONResponse({"detail": "Sign in required."}, status_code=401)
+        return JSONResponse({"detail": "Request too large."}, status_code=413)
+    large = size > LARGE_BODY_BYTES
+    if large:
+        turns, turn = _turns.setdefault(saving, anyio.CapacityLimiter(2)), object()
         try:
+            if not turns.available_tokens and turns.statistics().tasks_waiting >= MOST_WAITING:
+                raise TimeoutError
+            with anyio.fail_after(TURN_S):
+                await turns.acquire_on_behalf_of(turn)
+        except TimeoutError:
+            return JSONResponse({"detail": "Many files are arriving just now. Please try again in a minute."},
+                                status_code=503, headers={"Retry-After": "30"})
+    try:
+        if saving or large:
             # nothing is being saved until all of it is here, and an upload
             # that stalls half way would hold every restore up
-            await request.body()
-            with maintenance.writing():
-                response = await call_next(request)
-        except ClientDisconnect:
-            response = Response(status_code=400)      # nobody is there to read it
-        except maintenance.Busy as exc:
-            response = JSONResponse({"detail": str(exc)}, status_code=503,
-                                    headers={"Retry-After": "30"})
-    else:
-        response = await call_next(request)
+            try:
+                with anyio.fail_after(ARRIVE_S):
+                    await request.body()
+            except TimeoutError:
+                return JSONResponse({"detail": "That took too long to arrive. Please try again."}, status_code=408)
+        with maintenance.writing() if saving else nullcontext():
+            return await call_next(request)
+    except ClientDisconnect:
+        return Response(status_code=400)          # nobody is there to read it
+    except maintenance.Busy as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "30"})
+    finally:
+        request._body = b""       # it refers to itself, and would keep this until the collector comes
+        if large:
+            turns.release_on_behalf_of(turn)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await _answered(request, call_next)
     frameable = request.url.path.startswith("/admin/visual/")
     response.headers["Content-Security-Policy"] = CSP_FRAMEABLE if frameable else CSP
     response.headers["X-Content-Type-Options"] = "nosniff"

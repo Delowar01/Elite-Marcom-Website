@@ -15,17 +15,17 @@ import re
 import secrets
 import time
 from contextlib import contextmanager
-from itertools import islice
 from pathlib import Path
 
-from . import config, memory
+from . import config, pictures
+from .pictures import MediaError
 from .security import inside
 
 MEDIA_DIR = config.RUNTIME_DIR / "media"
 GLB_DIR = config.RUNTIME_DIR / "media" / "glb"
 OVERRIDES_DIR = config.RUNTIME_DIR / "overrides"
 
-LIBRARY_MAX_BYTES = 15 * 1024 * 1024
+LIBRARY_MAX_BYTES = pictures.MAX_BYTES
 LIBRARY_MAX_DIM = 2560
 GLB_MAX_BYTES = 40 * 1024 * 1024
 GLB_TARGET = "assets/aces-exhibition.glb"
@@ -34,110 +34,8 @@ GLB_TARGET = "assets/aces-exhibition.glb"
 REPLACEABLE_EXTS = {".webp", ".png", ".jpg", ".jpeg", ".svg", ".glb"}
 
 
-class MediaError(Exception):
-    """User-facing validation error (message is safe to show)."""
-
-
-# ---------------- signatures & conversion ----------------
-
-def _sniff(data: bytes) -> str | None:
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "webp"
-    return None
-
-
-#: How many pixels may be decoded. Pillow keeps 4 bytes of each, and the rest is
-#: what was measured on top: a PNG with transparency takes 10, a JPEG that comes
-#: in passes as many, a WebP 19. An ordinary JPEG can be decoded at half its
-#: size, which a phone's 48 megapixels are: they were 370 MB of the 512 this
-#: process may have.
-MOST_PIXELS = {"png": 25_000_000, "jpeg": 25_000_000, "webp": 12_500_000}
-MOST_PIXELS_JPEG = 60_000_000
-MOST_PASSES = 100            # of a JPEG; every one goes over the whole picture, and ten is usual
-
-
-# those with a length after them. Not what stands for a byte 255 in the picture, not
-# the marks inside a pass, and not one there is none of: libjpeg steps over these
-_MARKER = re.compile(rb"\xff([\xc0-\xcf\xd8-\xfe])")
-
-
-def _passes(data: bytes):
-    """How many colours each pass of a JPEG has in it, up to the end of the
-    picture. A phone may put a film behind that, and a small picture in front."""
-    at = 2
-    while found := _MARKER.search(data, at):
-        marker, at = found[1], found.end()
-        if marker == b"\xd9":
-            return
-        if marker == b"\xda":
-            yield int.from_bytes(data[at + 2:at + 3], "big")
-        at += int.from_bytes(data[at:at + 2], "big")
-
-
-def _in_one_pass(im, data: bytes) -> bool:
-    """Whether a JPEG can be decoded a line at a time. libjpeg's own rule: it is
-    not progressive, and its first pass has every colour in it. Of any other it
-    keeps the whole picture, however small it is asked to make it."""
-    return not im.info.get("progressive") and next(_passes(data), 0) == im.layers
-
-
-def _open_image(data: bytes, max_dim: int = LIBRARY_MAX_DIM):
-    """The picture, large enough for `max_dim`. Its size is known before it is decoded."""
-    from PIL import Image
-
-    if len(data) > LIBRARY_MAX_BYTES:
-        raise MediaError("Images must be 15 MB or smaller.")
-    kind = _sniff(data)
-    if kind is None:
-        raise MediaError("Please upload a PNG, JPEG or WebP image.")
-    try:
-        im = Image.open(io.BytesIO(data))
-        width, height = im.size
-        pixels = width * height
-        if pixels > MOST_PIXELS[kind]:
-            if kind != "jpeg" or pixels > MOST_PIXELS_JPEG or not _in_one_pass(im, data):
-                raise MediaError(f"That picture has too many pixels ({width} × {height}). Please "
-                                 "save it smaller, or as an ordinary JPEG of up to 60 megapixels.")
-            smaller = max_dim / max(width, height)
-            im.draft(None, (int(width * smaller), int(height * smaller)))
-        if kind == "jpeg" and next(islice(_passes(data), MOST_PASSES, None), 0):
-            raise MediaError("That picture is saved in an unusual way. Please save it again as "
-                             "an ordinary JPEG.")
-        im.load()
-    except MediaError:
-        raise
-    except Exception:
-        raise MediaError("That file is not a valid image.")
-    if width < 8 or height < 8:
-        raise MediaError("Image dimensions are out of range.")
-    return im
-
-
-def _encode(im, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
-    """Re-encode (strips EXIF/metadata) with an optional size cap. `im` itself
-    is made smaller: a copy of it would be as large again."""
-    if max(im.width, im.height) > max_dim:
-        im.thumbnail((max_dim, max_dim))
-    buf = io.BytesIO()
-    if fmt == "webp":
-        im.convert("RGBA" if "A" in im.getbands() else "RGB").save(
-            buf, format="WEBP", quality=82, method=4)
-    elif fmt == "png":
-        im.convert("RGBA" if "A" in im.getbands() else "RGB").save(buf, format="PNG")
-    else:  # jpeg
-        im.convert("RGB").save(buf, format="JPEG", quality=88)
-    return buf.getvalue()
-
-
-def _as_we_keep_it(data: bytes, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
-    """An uploaded picture, encoded again. One at a time, whoever asks:
-    uploads and the check of an import are on threads of their own."""
-    with memory.one_at_a_time:
-        return _encode(_open_image(data, max_dim), fmt, max_dim)
+def _picture(data: bytes, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
+    return pictures.made(data, fmt, max_dim)[0]
 
 
 @contextmanager
@@ -195,7 +93,7 @@ def ingest_library_image(data: bytes, orig_name: str, alt: str, by: str) -> dict
     from . import adminauth as aa
 
     _scan(data)
-    encoded = _as_we_keep_it(data, "webp")
+    encoded = _picture(data, "webp")
     digest = hashlib.sha256(encoded).hexdigest()[:16]
     file_name = f"{digest}.webp"
     from PIL import Image
@@ -238,7 +136,7 @@ def is_what_it_says(name: str, head: bytes) -> bool:
     suffix = Path(name).suffix.lower()
     if suffix == ".glb":
         return head.startswith(b"glTF")
-    return _sniff(head) == {".webp": "webp", ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg"}.get(suffix, "")
+    return pictures.sniff(head) == {".webp": "webp", ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg"}.get(suffix, "")
 
 
 def restored_picture(row: dict) -> tuple | None:
@@ -578,7 +476,7 @@ def replace_site_asset(rel_path: str, data: bytes, by: str) -> dict:
         raise MediaError("Replace the 3D model from the Website & Brand → 3D hero section.")
     else:
         fmt = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg"}.get(ext.lstrip("."), "webp")
-        out = _as_we_keep_it(data, fmt, 4096)
+        out = _picture(data, fmt)
     _put(OVERRIDES_DIR / rel, out)
     return {"path": rel, "bytes": len(out)}
 
@@ -627,25 +525,10 @@ def set_identity(slot: str, data: bytes, by: str) -> None:
         check_svg(data)
         _put(OVERRIDES_DIR / cfg["path"], data)
     elif cfg["kind"] == "favicon":
-        with memory.one_at_a_time:
-            icons = _favicons(data)
-        for rel, icon in icons.items():
+        for rel, icon in zip(_FAVICON_SIZES, pictures.made(data, "icon", *_FAVICON_SIZES.values())):
             _put(OVERRIDES_DIR / rel, icon)
     else:  # pdfLogo — transparent PNG used by reportlab documents
-        _put(OVERRIDES_DIR / cfg["path"], _as_we_keep_it(data, "png", 1800))
-
-
-def _favicons(data: bytes) -> dict[str, bytes]:
-    im, out = _open_image(data), {}
-    if im.width < 128 or im.height < 128:
-        raise MediaError("Favicon source should be at least 128×128 px.")
-    for rel, size in _FAVICON_SIZES.items():
-        icon = im.convert("RGBA")                 # always another one
-        icon.thumbnail((size, size))
-        buf = io.BytesIO()
-        icon.save(buf, format="PNG")
-        out[rel] = buf.getvalue()
-    return out
+        _put(OVERRIDES_DIR / cfg["path"], pdf_logo(data))
 
 
 def reset_identity(slot: str) -> None:
@@ -657,6 +540,11 @@ def reset_identity(slot: str) -> None:
             (OVERRIDES_DIR / rel).unlink(missing_ok=True)
         return
     (OVERRIDES_DIR / cfg["path"]).unlink(missing_ok=True)
+
+
+def pdf_logo(data: bytes) -> bytes:
+    """As it is kept. Every PDF opens it, so one out of a backup is as well."""
+    return _picture(data, "png", 1800)
 
 
 def pdf_logo_path() -> Path | None:

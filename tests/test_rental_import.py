@@ -25,10 +25,10 @@ import anyio
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image, ImageFile
+from PIL import Image
 
 from server import adminauth as aa
-from server import backup, config, content, maintenance, media
+from server import apart, backup, config, content, maintenance, media
 from server import rental_import as ri
 from server.main import app
 
@@ -599,37 +599,18 @@ def test_only_web_addresses_are_accepted(url):
 def test_a_redirect_is_refused_rather_than_followed(monkeypatch):
     """A permitted host that redirects is the usual way into a private
     network, so the importer stops at the first hop."""
-    class FakeResponse:
-        status_code = 302
-        headers = {"location": "http://169.254.169.254/"}
-
-        def iter_bytes(self):
-            return iter(())
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    class FakeClient:
-        def __init__(self, **kw):
-            assert kw.get("follow_redirects") is False, "redirects must stay off"
-            assert kw.get("trust_env") is False, "no proxy inheritance"
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def stream(self, method, url):
-            return FakeResponse()
-
     import httpx
 
+    real = httpx.AsyncClient
+
+    def client(**kw):
+        assert kw.get("follow_redirects") is False, "redirects must stay off"
+        assert kw.get("trust_env") is False, "no proxy inheritance"
+        return real(transport=httpx.MockTransport(lambda request: httpx.Response(
+            302, headers={"location": "http://169.254.169.254/"})))
+
     monkeypatch.setattr(ri, "_public_ip", lambda host: None)
-    monkeypatch.setattr(httpx, "Client", FakeClient)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
     with pytest.raises(ri.ImportError_) as exc:
         ri.fetch_image_url("https://cdn.example.com/a.png")
     assert "redirect" in str(exc.value)
@@ -906,18 +887,73 @@ def test_the_name_of_a_column_is_not_repeated_at_any_length():
 def test_nor_can_what_is_read_fill_the_disk(tmp_path):
     code = """if True:
         import os
-        from server import rental_import as ri
-        ri.MAX_SHEET_BYTES = 100_000
+        from server import apart, rental_import as ri
         ri._workbook_rows = lambda data: [{"_row": 1, "a": "x" * 1000}] * 10_000
-        os._exit(ri._reader())
+        apart.child(ri._reader, ri.SHEET_MAX_MEMORY, 30, 1_300_000)
     """
     with open(tmp_path / "out", "wb") as out:
         done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=out,
                               stderr=subprocess.DEVNULL, timeout=40)
     with open("/dev/full", "wb") as out:             # and that is not the workbook's fault
         assert subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=out,
-                              stderr=subprocess.DEVNULL, timeout=40).returncode not in (0, ri._REFUSED, ri._TOO_MUCH)
-    assert done.returncode == ri._TOO_MUCH and 0 < (tmp_path / "out").stat().st_size <= 1_300_000
+                              stderr=subprocess.DEVNULL, timeout=40).returncode not in (0, apart._REFUSED, apart._TOO_MUCH)
+    assert done.returncode == apart._TOO_MUCH and 0 < (tmp_path / "out").stat().st_size <= 1_300_000
+
+
+def test_a_process_ends_when_its_time_is_over_though_nobody_waits_for_it():
+    code = """if True:
+        from server import apart
+
+        def work(data, out):
+            while True:
+                pass
+
+        apart.child(work, 100_000_000, 1, 1000)
+    """
+    done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", timeout=20)
+    assert done.returncode < 0
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/oom_score_adj"), reason="only Linux has it")
+def test_should_memory_run_out_the_website_is_not_the_one_to_go():
+    code = """if True:
+        from server import apart
+        apart.child(lambda data, out: out.write(open("/proc/self/oom_score_adj", "rb").read()), 10**8, 9, 1000)
+    """
+    done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=subprocess.PIPE, timeout=20)
+    assert done.stdout == b"1000\n"
+
+
+def test_one_long_text_in_every_cell_is_too_much_text(monkeypatch):
+    monkeypatch.setattr(ri, "MAX_SHEET_BYTES", 10_000)
+    sheet = lambda rows: ri._rows([(1, ("id", "name")), *((n, (f"rent-{n}", "x" * 1000)) for n in range(2, rows))])
+    assert len(sheet(10)) == 8
+    with pytest.raises(ri.ImportError_, match="too much text"):
+        sheet(20)
+
+
+def test_what_a_workbook_is_linked_to_is_not_read():
+    """Another workbook, which is not ours to open and need not be there."""
+    a = zipfile.ZipFile(io.BytesIO(a_workbook()))
+    book, rels = a.read("xl/workbook.xml"), a.read("xl/_rels/workbook.xml.rels")
+    link = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    data = a_workbook(more={
+        "xl/workbook.xml": book.replace(b"</sheets>", b"</sheets><externalReferences><externalReference xmlns:r='%s' "
+                                        b"r:id='rId99'/></externalReferences>" % link),
+        "xl/_rels/workbook.xml.rels": rels.replace(b"</Relationships>", b"<Relationship Id='rId99' Type='%s/externalLink' "
+                                                   b"Target='externalLinks/externalLink1.xml'/></Relationships>" % link)})
+    assert len(ri.parse_sheet(data, "a.xlsx")) == 1
+
+
+@pytest.mark.parametrize("limit, most, why", [
+    ("MAX_ZIP_ENTRIES", 2, "more than 2 files"), ("MAX_ZIP_UNCOMPRESSED", 5000, "expands to more"),
+    ("MAX_IMAGE_BYTES", 2000, "larger than 15 MB")])
+def test_an_archive_has_its_limits(monkeypatch, limit, most, why):
+    data = images_zip({f"{n}.png": os.urandom(2100) for n in range(3)})
+    assert len(ri.ZipImages(data).read("1.png")) == 2100
+    monkeypatch.setattr(ri, limit, most)
+    with pytest.raises(ri.ImportError_, match=why):
+        ri.ZipImages(data).read("1.png")
 
 
 def test_a_workbook_that_cannot_be_read_at_all_says_so(monkeypatch):
@@ -942,7 +978,7 @@ def test_it_is_not_the_workbook_s_fault_when_it_cannot_be_read_here(monkeypatch,
     elif why == "fails to start":
         monkeypatch.setattr(config, "BASE_DIR", tmp_path)
     else:
-        monkeypatch.setattr(ri.tempfile, "TemporaryFile", lambda: open(tmp_path / "no" / "room", "wb"))
+        monkeypatch.setattr(apart.tempfile, "TemporaryFile", lambda: open(tmp_path / "no" / "room", "wb"))
     with pytest.raises(ri.ImportError_, match="cannot be read just now"):
         ri.parse_sheet(a_workbook(), "a.xlsx")
 
@@ -1269,26 +1305,39 @@ def test_a_check_answers_before_the_browser_gives_up(monkeypatch):
     assert d["rows"][1]["errors"] == []
 
 
-def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch):
-    class Drip:
-        status_code, headers = 200, {"content-type": "image/png"}
+@pytest.mark.parametrize("what", ["head", "body"])
+def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch, what):
+    """Each piece came in time, and all of them took 28 times as long."""
+    async def drip(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\n" + (b"" if what == "head" else b"\r\n"))
+            while True:
+                writer.write(b"x")
+                await writer.drain()
+                await asyncio.sleep(0.05)
+        except ConnectionError:
+            pass
 
-        def __enter__(self):
-            return self
+    def serve():
+        async def run():
+            server = await asyncio.start_server(drip, "127.0.0.1", 0)
+            port.append(server.sockets[0].getsockname()[1])
+            ready.set()
+            await asyncio.sleep(4)
+        asyncio.run(run())
 
-        def __exit__(self, *_):
-            return False
-
-        def iter_bytes(self):
-            for _ in range(1000):
-                yield b"x"
-            pytest.fail("nobody stopped it")
-
-    monkeypatch.setattr(httpx.Client, "stream", lambda *a, **k: Drip())
+    real, port, ready = httpx.AsyncClient.stream, [], threading.Event()
+    threading.Thread(target=serve, daemon=True).start()
+    assert ready.wait(5)
+    monkeypatch.setattr(httpx.AsyncClient, "stream",
+                        lambda self, method, url: real(self, method, f"http://127.0.0.1:{port[0]}/a.png"))
     monkeypatch.setattr(ri, "_public_ip", lambda host: None)
-    monkeypatch.setattr(ri, "IMAGE_URL_TIMEOUT_S", 0)
+    monkeypatch.setattr(ri, "IMAGE_URL_TIMEOUT_S", 0.5)
+    began = time.monotonic()
     with pytest.raises(ri.ImportError_, match="too long"):
         ri.fetch_image_url("https://example.com/a.png")
+    assert time.monotonic() - began < 2
 
 
 @pytest.mark.parametrize("name", ["good", "refused"])
@@ -1350,123 +1399,6 @@ def a_photo(w, h, quality=88) -> bytes:
     buf = io.BytesIO()
     Image.effect_noise((w // 8, h // 8), 60).resize((w, h)).convert("RGB").save(buf, "JPEG", quality=quality)
     return buf.getvalue()
-
-
-@pytest.mark.parametrize("w, h, kind, how", [
-    (5100, 5000, "PNG", {}), (6000, 4300, "JPEG", {"progressive": True}), (8000, 7600, "JPEG", {}),
-    (4000, 3300, "WEBP", {})])
-def test_a_picture_that_is_too_large_is_refused_before_it_is_decoded(monkeypatch, w, h, kind, how):
-    """A few hundred KB can be 500 MB of nothing. What is too large depends on
-    the kind: only an ordinary JPEG can be decoded at half its size."""
-    buf = io.BytesIO()
-    Image.new("L", (w, h)).save(buf, kind, **how)
-    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
-    with pytest.raises(media.MediaError, match=f"{w} × {h}"):
-        media._open_image(buf.getvalue())
-
-
-@pytest.mark.parametrize("size, most, stored", [((8000, 6000), 120, (2560, 1920)), ((6000, 4000), 195, (2560, 1707))])
-def test_a_photograph_from_a_phone_does_not_take_the_server(tmp_path, size, most, stored):
-    """48 megapixels were 370 MB of the 512, beside whatever else goes on."""
-    (tmp_path / "a.jpg").write_bytes(a_photo(*size))
-    code = """if True:
-        import re, sys
-        import server.main
-        from PIL import Image, WebPImagePlugin
-        from server import media
-
-        def peak():
-            return int(re.search(r"VmHWM:\\s+(\\d+)", open("/proc/self/status").read())[1]) // 1024
-
-        data, was = open(sys.argv[1], "rb").read(), peak()
-        im = media._open_image(data)              # which whoever stores it still has
-        open(sys.argv[2], "wb").write(media._encode(im, "webp"))
-        print(peak() - was)
-    """
-    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "a.jpg"), str(tmp_path / "a.webp")],
-                          cwd=config.BASE_DIR, capture_output=True, text=True, timeout=100,
-                          env={**os.environ, "EM_RUNTIME_DIR": str(tmp_path / "rt")})
-    assert int(done.stdout) < most, done.stderr
-    assert Image.open(tmp_path / "a.webp").size == stored
-
-
-def test_a_large_photograph_for_the_site_keeps_the_size_the_site_has(monkeypatch, tmp_path):
-    monkeypatch.setattr(media, "OVERRIDES_DIR", tmp_path)
-    media.replace_site_asset("assets/about/creative-collage.webp", a_photo(8000, 3500), "a@example.com")
-    assert Image.open(tmp_path / "assets/about/creative-collage.webp").size == (4096, 1792)
-
-
-def test_and_an_ordinary_one_is_stored_exactly_as_before():
-    """Its name in the library is what is in it: a picture that came out
-    differently would be a second one when its sheet is imported again."""
-    data = a_photo(4000, 3000)
-    before = Image.open(io.BytesIO(data)).convert("RGB")
-    before.thumbnail((2560, 2560))
-    buf = io.BytesIO()
-    before.save(buf, "WEBP", quality=82, method=4)
-    assert media._encode(media._open_image(data), "webp") == buf.getvalue()
-
-
-def a_jpeg_in_passes(size, mode, extra=0) -> bytes:
-    """Not progressive, and still one colour after the other: libjpeg then
-    keeps all of it, however small it is asked to make the picture. With
-    `extra`, progressive, and the last pass that many times more."""
-    buf = io.BytesIO()
-    Image.new(mode, size).save(buf, "JPEG", **({"progressive": True} if extra else {}))
-    data = buf.getvalue()
-    if extra:
-        last = data[data.rindex(b"\xff\xda"):-2]
-        return data[:-2] + last * extra + b"\xff\xd9"
-    head = data[:data.index(b"\xff\xda")]
-    n, body = len(mode), data[data.index(b"\xff\xda"):]
-    first = body[2 + int.from_bytes(body[2:4], "big"):-2]
-    one = lambda c: b"\xff\xda\x00\x08\x01" + body[5 + 2 * c:7 + 2 * c] + b"\x00\x3f\x00"
-    return head + b"".join(one(c) + first for c in range(n)) + b"\xff\xd9"
-
-
-def test_a_jpeg_that_has_to_be_kept_whole_may_not_be_that_large(monkeypatch):
-    """915 KB took more than the 512 MB there are."""
-    ordinary = io.BytesIO()
-    Image.new("CMYK", (6000, 5000)).save(ordinary, "JPEG")
-    assert media._open_image(ordinary.getvalue()).size == (3000, 2500)
-    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
-    for mode in ("RGB", "CMYK"):
-        with pytest.raises(media.MediaError, match="6000 × 5000"):
-            media._open_image(a_jpeg_in_passes((6000, 5000), mode))
-
-
-def test_a_jpeg_of_a_thousand_passes_is_not_decoded(monkeypatch):
-    """136 KB took 16 seconds, and 15 MB may be uploaded."""
-    assert media._open_image(a_jpeg_in_passes((640, 480), "RGB", 5)).size == (640, 480)
-    # what a phone puts behind the picture is a film, and in the picture a small one of it
-    small, film = a_jpeg_in_passes((160, 120), "RGB"), b"\0\0\0\x18ftypmp42" + b"\xff\xda\x00\x01" * 500
-    photo = io.BytesIO()
-    Image.new("RGB", (640, 480)).save(photo, "JPEG", exif=b"Exif\0\0" + small + film)
-    assert media._open_image(photo.getvalue() + film).size == (640, 480)
-    # one with marks inside its passes, to find the way again after a damaged part
-    marked = io.BytesIO()
-    Image.new("RGB", (64, 64)).save(marked, "JPEG", restart_marker_blocks=1, progressive=True)
-    marked = marked.getvalue()
-    assert media._open_image(marked).size == (64, 64)
-    # of those, libjpeg steps over a mark that is none, and there is no length after it
-    last = marked[marked.rindex(b"\xff\xda"):-2]
-    hidden = marked[:-2] + b"\xff\x02\xff" + last * (60_000 // len(last)) + b"\xff\xd9"
-    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
-    many = a_jpeg_in_passes((640, 480), "RGB", 1000)
-    at = many.index(b"\xff\xda", many.index(b"\xff\xda") + 2)
-    for data in (many, hidden, many[:at] + b"\xff\xfe\x00\x04\xff\xd9" + many[at:]):      # an end that is none
-        with pytest.raises(media.MediaError, match="ordinary JPEG"):
-            media._open_image(data)
-
-
-def test_a_photograph_with_a_second_one_inside_is_an_ordinary_jpeg():
-    """As many phones save them. Pillow calls that MPO and not JPEG."""
-    for size in ((640, 480), (7000, 5000)):
-        buf = io.BytesIO()
-        Image.new("RGB", size, "navy").save(buf, "MPO", save_all=True, append_images=[Image.new("RGB", (320, 240))])
-        assert Image.open(io.BytesIO(buf.getvalue())).format == "MPO"
-        stored = Image.open(io.BytesIO(media._encode(media._open_image(buf.getvalue()), "webp")))
-        assert stored.size == (size if size[0] < 2560 else (2560, 1829)), size
 
 
 # ---------------- permissions and CSRF ----------------

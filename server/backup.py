@@ -74,7 +74,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, maintenance, memory
+from . import config, maintenance, memory, pictures
 from .security import MAX_STRUCTURE, inside, json_loads, json_structure
 
 MB = 1024 * 1024
@@ -983,6 +983,13 @@ def _content_of(pieces: list):
         yield from _unpacked(z, name)
 
 
+def _member(name: str, data: bytes) -> tuple[zipfile.ZipFile, str]:
+    """What we have made of a file, to be stored in its place."""
+    with zipfile.ZipFile(buf := io.BytesIO(), "w") as z:
+        z.writestr(name, data)
+    return zipfile.ZipFile(buf), name
+
+
 def _starts(pieces: list) -> bytes:
     return next(_content_of(pieces), b"")
 
@@ -1065,13 +1072,20 @@ def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str
     def override_ok(rel: str, pieces: list) -> bool:
         if not media.override_name_ok(rel):
             return False
-        if not rel.lower().endswith(".svg"):
+        logo = rel == media.IDENTITY_SLOTS["pdfLogo"]["path"]
+        if not logo and not rel.lower().endswith(".svg"):
             return signed(rel, pieces)
         # the same judgement the uploader makes; a backup of ours passes
         if sum(z.getinfo(name).file_size for z, name in pieces) > media.LIBRARY_MAX_BYTES:
             return False
+        data = b"".join(_content_of(pieces))
         try:
-            media.check_svg(b"".join(_content_of(pieces)))
+            if logo:
+                pieces[:] = [_member(rel, media.pdf_logo(data))]
+            else:
+                media.check_svg(data)
+        except pictures.NotNow as exc:
+            raise BackupError(f"{exc} Nothing was changed.")
         except media.MediaError:
             return False
         return True

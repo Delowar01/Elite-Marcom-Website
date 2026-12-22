@@ -4,12 +4,13 @@ page while somebody uploaded photographs."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import os
 import threading
 import time
-import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import httpx
@@ -18,7 +19,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from server import adminauth as aa
-from server import maintenance, media, memory
+from server import apart, main, maintenance, media, memory
 from server import rental_import as ri
 from server.main import app
 
@@ -129,20 +130,121 @@ def test_visitors_are_answered_while_a_file_is_stored(monkeypatch, what):
     assert len(given_back) == 2 and threading.current_thread() not in given_back
 
 
+def test_only_two_large_requests_are_taken_in_at_a_time():
+    """All of a request is in memory until it is answered. Seventy at once,
+    from anybody at all, ended the server in three seconds."""
+    reading, go = {"admin": 0, "visitor": 0}, asyncio.Event()
+
+    async def body(who):
+        reading[who] += 1
+        yield b"{"
+        await go.wait()
+        yield b" " * 99_999
+
+    async def work(browser):
+        post = lambda who, path: asyncio.create_task(browser.post(path, content=body(who), headers={
+            "content-length": "100000", "content-type": "application/json"}))
+        sent = [post(*to) for to in [("admin", "/api/admin/design/about"), ("visitor", "/api/contact/enquiries")] * 5]
+        await asyncio.sleep(0.3)
+        first, home = dict(reading), await browser.get("/")
+        go.set()
+        return first, home.status_code, {r.status_code for r in await asyncio.gather(*sent)}
+
+    # one does not wait for the other: visitors cannot keep the panel from saving
+    first, home, answers = at_once(work)
+    assert first == {"admin": 2, "visitor": 2} and home == 200
+    assert reading == {"admin": 5, "visitor": 5} and answers == {422}, "and everybody has a turn"
+
+
+@pytest.mark.parametrize("limit", ["TURN_S", "MOST_WAITING"])
+def test_who_waits_too_long_for_a_turn_is_told(monkeypatch, limit):
+    """Or would be behind too many others: each that waits has sent a part already."""
+    monkeypatch.setattr(main, limit, 0.1 if limit == "TURN_S" else 0)
+    held = Held(monkeypatch)
+
+    async def work(browser):
+        large = png(size=(2000, 2000)) + bytes(100_000)
+        sent = [asyncio.create_task(send(browser, data=large)) for _ in range(2)]
+        await soon(held.begun)
+        await asyncio.sleep(0.2)
+        third, small = await send(browser, data=large), await browser.post("/api/admin/media/99999/alt", json={"alt": ""})
+        held.go.set()
+        return third, small, await asyncio.gather(*sent)
+
+    third, small, others = at_once(work)
+    assert third.status_code == 503 and third.headers["retry-after"] and "again" in third.json()["detail"]
+    assert small.status_code == 404, "what is small does not wait"
+    assert [r.status_code for r in others] == [200, 200]
+
+
+@pytest.mark.parametrize("path", ["/api/careers/applications", "/api/admin/media/upload"])
+def test_what_does_not_arrive_gives_its_turn_back(monkeypatch, path):
+    monkeypatch.setattr(main, "ARRIVE_S", 0.2)
+
+    async def body():
+        yield b"{"
+        await asyncio.sleep(9)
+
+    async def work(browser):
+        head = {"content-length": "100000", "content-type": "application/json"}
+        stalled = [browser.post(path, content=body(), headers=head) for _ in range(4)]
+        return {r.status_code for r in await asyncio.gather(*stalled)}, (await send(browser)).status_code
+
+    began = time.monotonic()
+    assert at_once(work) == ({408}, 200) and time.monotonic() - began < 5
+
+
+def test_what_was_sent_is_gone_with_the_answer():
+    """Starlette's request refers to itself, so all of it stayed until the
+    collector came by: sixty visitors, one after the other, were 450 MB."""
+    async def work(browser):
+        cv = {"cv": ("a.pdf", bytes(3_000_000), "application/pdf")}
+        assert (await browser.post("/api/careers/applications", files=cv)).status_code == 422
+        for _ in range(3):
+            assert (await browser.post("/api/careers/applications", files=cv)).status_code == 422
+            assert (await send(browser, data=png() + bytes(3_000_000))).status_code == 200
+        return sum(len(r._body) for r in gc.get_objects()
+                   if type(r).__name__ == "_CachedRequest" and hasattr(r, "_body"))
+
+    gc.collect()
+    gc.disable()
+    try:
+        assert at_once(work) < 100_000
+    finally:
+        gc.enable()
+
+
+def test_a_visitor_sends_a_file_only_where_there_is_a_form_for_one():
+    stranger, much = TestClient(app), "x" * 300_000
+    assert stranger.post("/api/contact/enquiries", json={"message": much}).status_code == 413
+    # and in the panel whoever is not signed in any more is told that
+    assert stranger.post("/api/admin/login", json={"email": much}).status_code == 401
+    for path in ("media/upload", "backup/inspect"):
+        res = stranger.post(f"/api/admin/{path}", files={"file": ("a.png", bytes(300_000))})
+        assert res.status_code == 401 and "Sign in" in res.json()["detail"], path
+    assert client.post("/api/admin/media/upload", headers=csrf(), files={"file": ("a.png", bytes(9_000_000))}).status_code == 413
+    # fifty items with as long a note each as there may be
+    assert stranger.post("/api/rentals/enquiries", json={"items": ["\u0639" * 740] * 50}).status_code == 422
+    for path, name in (("/api/careers/applications", "cv"), ("/api/giveaways/enquiries", "logo")):
+        assert stranger.post(path, files={name: ("a.pdf", bytes(5_000_000))}).status_code == 422
+    assert client.post("/api/admin/design/about", headers=csrf(), json={"doc": {"x": much}}).status_code != 413
+
+
 def test_only_one_picture_is_in_memory_whoever_asks(monkeypatch):
     """Each may need half of what there is, and an import that is being
     checked stores pictures as well."""
-    here, most, real = [], [], media._open_image
+    here, most, real = [], [], apart.subprocess.run
 
-    def _open_image(*args):
-        im = real(*args)
+    def run(*args, **kwargs):
         here.append(1)
-        weakref.finalize(im, here.pop)
         most.append(len(here))
         time.sleep(0.05)
-        return im
+        try:
+            return real(*args, **kwargs)
+        finally:
+            here.pop()
 
-    monkeypatch.setattr(media, "_open_image", _open_image)
+    monkeypatch.setattr(apart.subprocess, "run", run)
     monkeypatch.setattr(ri, "validate_rows", lambda *a: [
         media.ingest_library_image(png((n, 0, 0)), "a.png", "", OWNER) for n in range(5)] and [])
 
@@ -156,15 +258,18 @@ def test_only_one_picture_is_in_memory_whoever_asks(monkeypatch):
 
 
 def test_nor_is_a_workbook_read_beside_it(monkeypatch):
-    """Each may need more than half of what there is: the process that reads
-    the workbook counts as well."""
-    held, begun, real = Held(monkeypatch, "_open_image"), threading.Event(), ri.subprocess.run
+    """Each may need more than half of what there is."""
+    held, begun, real = SimpleNamespace(begun=threading.Event(), go=threading.Event()), threading.Event(), apart.subprocess.run
 
-    def run(*args, **kwargs):
-        begun.set()
-        return real(*args, **kwargs)
+    def run(command, **kwargs):
+        if "server.pictures" in command:
+            held.begun.set()
+            held.go.wait(5)
+        else:
+            begun.set()
+        return real(command, **kwargs)
 
-    monkeypatch.setattr(ri.subprocess, "run", run)
+    monkeypatch.setattr(apart.subprocess, "run", run)
     picture = threading.Thread(target=media.replace_site_asset, args=(ARTWORK, png(), OWNER))
     workbook = threading.Thread(target=ri.parse_sheet, args=(ri.template_xlsx(["Seating"]), "a.xlsx"))
     picture.start()

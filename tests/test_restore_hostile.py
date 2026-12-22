@@ -21,9 +21,10 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from PIL import Image
 
 from server import adminauth as aa
-from server import backup, catalogue as cat, catalogue_share as cs, config, content, maintenance, media
+from server import apart, backup, catalogue as cat, catalogue_share as cs, config, content, maintenance, media
 
 from tests.backup_helpers import library_name, photo
 from tests.test_backup_restore import (NOTHING, archive, content_rows, seed_content,  # noqa: F401
@@ -308,6 +309,39 @@ def test_a_backup_that_takes_too_long_to_judge_is_given_up(stores, monkeypatch):
     with pytest.raises(backup.BackupError, match="too large for the panel to restore"):
         backup.create_set()
     assert [m["set"] for m in backup.made()] == [made]
+
+
+def test_a_logo_that_cannot_be_read_just_now_is_not_left_out(stores, monkeypatch):
+    seed_content()
+    buf = io.BytesIO()
+    Image.new("RGBA", (300, 100)).save(buf, "PNG")
+    media.set_identity("pdfLogo", buf.getvalue(), "o@example.com")
+    before = (media.OVERRIDES_DIR / "pdf-logo.png").read_bytes()
+    monkeypatch.setattr(apart.sys, "executable", "/no/python")
+    with pytest.raises(backup.BackupError, match="cannot be read just now.*Nothing was changed"):
+        backup.restore(archive([("overrides/pdf-logo.png", before)]), "o@example.com")
+    assert (media.OVERRIDES_DIR / "pdf-logo.png").read_bytes() == before and content_rows() == ["Kept"]
+
+
+def test_the_logo_in_the_documents_is_stored_as_an_uploaded_one_is(stores):
+    """Every PDF opens it, in the website: one of 273 KB took more than a gigabyte each time."""
+    def png(im):
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return buf.getvalue()
+
+    logo = media.OVERRIDES_DIR / "pdf-logo.png"
+    media.set_identity("pdfLogo", png(Image.new("RGBA", (2400, 800), (240, 90, 20, 128))), "o@example.com")
+    ours = logo.read_bytes()
+    blob, _ = backup.create()
+    logo.unlink()
+    assert backup.restore(blob, "o@example.com")["refused"] == 0 and logo.read_bytes() == ours
+    large = png(Image.new("LA", (4000, 1000)))
+    assert backup.restore(archive([("overrides/pdf-logo.png", large)]), "o@example.com")["refused"] == 0
+    assert Image.open(logo).size == (1800, 450)
+    for bad in (png(Image.new("LA", (12000, 12000))), large[:900]):
+        assert backup.restore(archive([("overrides/pdf-logo.png", bad)]), "o@example.com")["refused"] == 1
+        assert Image.open(logo).size == (1800, 450)
 
 
 @pytest.mark.parametrize("what", [{"content": [TEXT]}, {"members": [("overrides/assets/a.webp", photo(100))]}],

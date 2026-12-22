@@ -15,8 +15,8 @@ copy of the upload with them.
 """
 from __future__ import annotations
 
+import asyncio
 import csv
-import errno
 import io
 import ipaddress
 import json
@@ -24,15 +24,13 @@ import os
 import re
 import secrets
 import socket
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
 import zipfile
 
-from . import config, maintenance, memory
+from . import apart, config, maintenance, memory
 
 # ---------------- limits ----------------
 
@@ -64,7 +62,7 @@ KEEP_HISTORY = 50
 CLEAR_TOKEN = "[clear]"      # the one way a spreadsheet may empty a field
 
 
-class ImportError_(Exception):
+class ImportError_(apart.Refused):
     """User-facing message; safe to show in the panel."""
 
 
@@ -275,70 +273,28 @@ def _cell_text(value) -> str:
 
 
 def _rows_from_xlsx(data: bytes) -> list[dict]:
-    """The rows of a workbook, read by a process of its own (`_reader`).
-
-    openpyxl takes what a file asks for: 8 KB of empty styles, or one picture
-    named a hundred times, took all the memory there is, and one sheet named
-    50,000 times would have taken hours. Rules for what a workbook may hold
-    were got round again and again. This ends with the process, whatever it is."""
-    too_much = ("That workbook holds too much. Please save only the sheet with the items, "
-                "or save it as CSV.")
+    """The rows of a workbook, read by a process of its own (`apart`)."""
     try:
-        with memory.one_at_a_time, tempfile.TemporaryFile() as out:
-            code = subprocess.run([sys.executable, "-W", "ignore", "-m", "server.rental_import"],
-                                  input=data, stdout=out, cwd=config.BASE_DIR,
-                                  timeout=SHEET_MAX_S).returncode
-            out.seek(0)
-            if code == 0:
-                names = json.loads(next(out))
-                return [dict(zip(names, json.loads(line))) for line in out]
-            if code == _REFUSED:
-                raise ImportError_(json.loads(out.read()))
-    except subprocess.TimeoutExpired:
-        code = _TOO_MUCH
+        with apart.result("server.rental_import", data, seconds=SHEET_MAX_S) as out:
+            names = json.loads(next(out))
+            return [dict(zip(names, json.loads(line))) for line in out]
+    except apart.TooMuch:
+        raise ImportError_("That workbook holds too much. Please save only the sheet with the items, "
+                           "or save it as CSV.")
+    except apart.Refused as exc:
+        raise ImportError_(str(exc))
     except OSError:
-        code = 1
-    if code == _TOO_MUCH or code < 0:             # stopped by a signal, as by the limit of its time
-        raise ImportError_(too_much)
-    raise ImportError_("Workbooks cannot be read just now. Please save it as CSV and upload that.")
+        raise ImportError_("Workbooks cannot be read just now. Please save it as CSV and upload that.")
 
 
-_REFUSED, _TOO_MUCH = 3, 4                        # anything else has nothing to do with the workbook
-
-
-def _reader() -> int:
-    """What that process does: a workbook in; the names of the columns and then
-    each row out, a line of JSON each, or the sentence that says why not.
-    Without its limits (on Windows, where there is no `resource`) it is still a
-    process that can be stopped."""
-    try:
-        import resource
-
-        resource.setrlimit(resource.RLIMIT_DATA, (SHEET_MAX_MEMORY, SHEET_MAX_MEMORY))
-        # a letter takes up to twelve bytes in JSON
-        resource.setrlimit(resource.RLIMIT_FSIZE, (13 * MAX_SHEET_BYTES, 13 * MAX_SHEET_BYTES))
-        # should whoever waits for it be gone
-        resource.setrlimit(resource.RLIMIT_CPU, (SHEET_MAX_S, SHEET_MAX_S))
-    except ImportError:
-        pass
+def _reader(data: bytes, out) -> None:
+    """What that process does: the names of the columns and then each row, a
+    line of JSON each."""
     sys.modules["numpy"] = None       # openpyxl takes it if it is there, and it takes 30 MB
-    try:
-        rows = _workbook_rows(sys.stdin.buffer.read())
-        # once, and not with every row, which is as wide as the first: it was filled up
-        print(json.dumps(list(rows[0]) if rows else []))
-        for row in rows:
-            print(json.dumps(list(row.values())))
-        sys.stdout.flush()
-    except ImportError_ as exc:
-        print(json.dumps(str(exc)))
-        return _REFUSED
-    except MemoryError:
-        return _TOO_MUCH
-    except OSError as exc:
-        if exc.errno != errno.EFBIG:              # that is our limit, and a full disk is not
-            raise
-        return _TOO_MUCH
-    return 0
+    rows = _workbook_rows(data)
+    # once, and not with every row, which is as wide as the first: it was filled up
+    for line in ([*rows[0]] if rows else [], *(list(row.values()) for row in rows)):
+        out.write(json.dumps(line).encode() + b"\n")
 
 
 def _workbook_rows(data: bytes) -> list[dict]:
@@ -519,8 +475,6 @@ def _public_ip(host: str) -> None:
 
 
 def fetch_image_url(url: str) -> bytes:
-    import httpx
-
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise ImportError_("Image links must start with https://")
@@ -530,31 +484,37 @@ def fetch_image_url(url: str) -> bytes:
         raise ImportError_("Image links may not name a port.")
     _public_ip(parsed.hostname)
     try:
-        with httpx.Client(timeout=IMAGE_URL_TIMEOUT_S, follow_redirects=False,
-                          trust_env=False) as client:
-            with client.stream("GET", url) as res:
-                if res.status_code in (301, 302, 303, 307, 308):
-                    # a redirect is where an allowed host hands off to a private
-                    # one, so it is refused rather than followed
-                    raise ImportError_("That image link redirects elsewhere; "
-                                       "please use the final address.")
-                if res.status_code != 200:
-                    raise ImportError_(f"That image link answered {res.status_code}.")
-                ctype = (res.headers.get("content-type") or "").split(";")[0].strip().lower()
-                if ctype and not ctype.startswith("image/"):
-                    raise ImportError_(f"That link is {ctype or 'not an image'}, not an image.")
-                buf, began = bytearray(), time.monotonic()
-                for chunk in res.iter_bytes():
-                    buf += chunk
-                    if time.monotonic() - began > IMAGE_URL_TIMEOUT_S:
-                        raise ImportError_("That image took too long to download.")
-                    if len(buf) > MAX_IMAGE_BYTES:
-                        raise ImportError_("That image is larger than 15 MB.")
-                return bytes(buf)
+        # all of it, and not every piece: a host can send one letter at a time
+        return asyncio.run(asyncio.wait_for(_download(url), IMAGE_URL_TIMEOUT_S))
     except ImportError_:
         raise
+    except asyncio.TimeoutError:
+        raise ImportError_("That image took too long to download.")
     except Exception:
         raise ImportError_("That image could not be downloaded.")
+
+
+async def _download(url: str) -> bytes:
+    import httpx
+
+    async with httpx.AsyncClient(timeout=IMAGE_URL_TIMEOUT_S, follow_redirects=False,
+                                 trust_env=False) as client, client.stream("GET", url) as res:
+        if res.status_code in (301, 302, 303, 307, 308):
+            # a redirect is where an allowed host hands off to a private
+            # one, so it is refused rather than followed
+            raise ImportError_("That image link redirects elsewhere; "
+                               "please use the final address.")
+        if res.status_code != 200:
+            raise ImportError_(f"That image link answered {res.status_code}.")
+        ctype = (res.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if ctype and not ctype.startswith("image/"):
+            raise ImportError_(f"That link is {ctype or 'not an image'}, not an image.")
+        buf = bytearray()
+        async for chunk in res.aiter_bytes():
+            buf += chunk
+            if len(buf) > MAX_IMAGE_BYTES:
+                raise ImportError_("That image is larger than 15 MB.")
+        return bytes(buf)
 
 
 # ---------------- turning one row into a rental item ----------------
@@ -1146,4 +1106,5 @@ def history_failures(entry_id: int) -> list[dict] | None:
 
 
 if __name__ == "__main__":
-    sys.exit(_reader())
+    # a letter takes up to twelve bytes in JSON
+    apart.child(_reader, SHEET_MAX_MEMORY, SHEET_MAX_S, 13 * MAX_SHEET_BYTES)
