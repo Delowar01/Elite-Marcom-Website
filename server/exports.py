@@ -223,7 +223,13 @@ def logo_reader(height: float = 26.0):
             buf = io.BytesIO()
             art.save(buf, "PNG", optimize=True)
         buf.seek(0)
-        out = (ImageReader(buf), art.width, art.height)
+        reader = ImageReader(buf)
+        # decoded here rather than on first use, which would be in the middle
+        # of a page, and of two documents at once when two start together
+        reader.getRGBData()
+        if reader._dataA is not None:
+            reader._dataA.getRGBData()
+        out = (reader, art.width, art.height)
     except Exception:
         out = (None, 0, 0)
     _LOGO_CACHE[key] = out

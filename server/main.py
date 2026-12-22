@@ -80,6 +80,10 @@ CSP_FRAMEABLE = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 async def security_headers(request: Request, call_next):
     if request.method == "POST":
         length = request.headers.get("content-length")
+        # everything below is decided on the declared length. A browser always
+        # sends one, and the proxy in front adds one when it buffers
+        if length is None and "transfer-encoding" in request.headers:
+            return JSONResponse({"detail": "Request length required."}, status_code=411)
         if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
             allowed = (request.url.path in LARGE_UPLOAD_PATHS
                        and int(length) <= MAX_LARGE_BODY_BYTES

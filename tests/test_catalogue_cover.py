@@ -20,7 +20,7 @@ import time
 import pytest
 
 from server import catalogue as cat
-from server import cover
+from server import cover, exports
 
 STOCK_AT = 1760000000
 MM = 25.4 / 72
@@ -389,3 +389,22 @@ def test_the_cover_costs_one_image_object_however_long_the_catalogue():
     one = image_bytes(one_product_pdf(count=1))
     many = image_bytes(one_product_pdf(count=12))
     assert many == one, "the cover's imagery is not repeated per page"
+
+
+def test_catalogues_that_start_together_do_not_share_a_half_read_picture():
+    """The first use of the artwork in a process, by eight documents at once.
+    One shared reader decoded on first use, and some of them failed."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def draw(_):
+        doc = cat.Document(market="uae", title="T", count=1, stock_at=1, stock_is_known=True)
+        doc.cover()
+        doc.contents([("CODE", "Name")])
+        return hashlib.sha256(b"".join(sorted(
+            m[1] for m in re.finditer(rb"stream\r?\n(.*?)endstream", doc.finish(), re.S)))).hexdigest()
+
+    for _ in range(6):
+        cover._assets.clear()
+        exports._LOGO_CACHE.clear()
+        with ThreadPoolExecutor(8) as pool:
+            assert len(set(pool.map(draw, range(8)))) == 1

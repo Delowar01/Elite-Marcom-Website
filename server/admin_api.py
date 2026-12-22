@@ -16,6 +16,7 @@ from typing import Annotated, Literal
 
 from fastapi import (APIRouter, File, Form, Header, HTTPException, Query, Request, Response,
                      UploadFile)
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -2808,7 +2809,9 @@ async def admin_backup_restore(request: Request, file: UploadFile = File(...),
                             detail='Type RESTORE to confirm — this replaces the current content.')
     blob = await file.read()
     try:
-        info = backup.restore(blob, session["email"])
+        # on a worker thread: unpacking a media library takes seconds, and the
+        # website goes on answering meanwhile
+        info = await run_in_threadpool(backup.restore, blob, session["email"])
     except backup.BackupError as exc:
         aa.audit(session, "backup.restore_refused", "operations",
                  {"reason": str(exc)}, _ip_hash(request))
@@ -2827,7 +2830,7 @@ async def admin_backup_inspect(request: Request, file: UploadFile = File(...),
     from . import backup
 
     try:
-        return backup.inspect(await file.read())
+        return await run_in_threadpool(backup.inspect, await file.read())
     except backup.BackupError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

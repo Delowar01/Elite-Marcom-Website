@@ -147,7 +147,20 @@ class DesignError(Exception):
     """User-facing validation error."""
 
 
-def validate_doc(doc: dict, global_scope: bool = False) -> dict:
+def restored_doc(page: str, raw: str) -> str | None:
+    """A stored document out of a backup, or None when it is not one.
+
+    Held to the rules it was saved under, except that the page a copied
+    section came from may be one this same backup is about to bring back.
+    """
+    try:
+        return json.dumps(validate_doc(json.loads(raw), global_scope=page == "_global",
+                                       pages_known=False), ensure_ascii=False)
+    except (DesignError, AttributeError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def validate_doc(doc: dict, global_scope: bool = False, pages_known: bool = True) -> dict:
     """Return a cleaned copy; raise DesignError on anything out of policy."""
     if not isinstance(doc, dict):
         raise DesignError("Invalid design document.")
@@ -232,7 +245,9 @@ def validate_doc(doc: dict, global_scope: bool = False) -> dict:
         if out:
             clean["elements"][path] = out
     sections = doc.get("sections") or {}
-    if not global_scope and isinstance(sections, dict):
+    if not isinstance(sections, dict):
+        raise DesignError("Invalid section list.")
+    if not global_scope:
         from . import blocks
 
         clean_sec: dict = {}
@@ -255,11 +270,11 @@ def validate_doc(doc: dict, global_scope: bool = False) -> dict:
 
                 src_page = str(source.get("page") or "")
                 src_sec = str(source.get("sec") or "")
-                if src_page not in content.all_pages():
+                if pages_known and src_page not in content.all_pages():
                     raise DesignError("That page is not one of ours.")
                 if not _SEC_ID_RE.match(src_sec):
                     raise DesignError("Invalid copied-section id.")
-                refusal = copy_refusal(src_page, src_sec)
+                refusal = copy_refusal(src_page, src_sec) if pages_known else ""
                 if refusal:
                     raise DesignError(refusal)
                 clean_added.append({"id": sid, "from": {"page": src_page, "sec": src_sec}})

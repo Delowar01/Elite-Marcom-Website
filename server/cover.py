@@ -316,11 +316,15 @@ def _rgb(hex_colour: str) -> tuple[int, int, int]:
 
 # ---------------- assets ----------------
 
-_assets: dict[str, object] = {}
+_assets: dict[str, bytes] = {}
 
 
 def _reader(name: str):
-    """An ImageReader for one cover asset, read once per process.
+    """An ImageReader for one cover asset, whose file is read once per process.
+
+    The bytes are what is kept. A reader decodes on first use and holds a file
+    position, so one shared by two catalogues that start together hands one of
+    them half a picture.
 
     A PNG is handed to reportlab **as it is**, so its alpha becomes a soft
     mask: the wordmark keeps its transparent ground and the watermark is a
@@ -329,25 +333,19 @@ def _reader(name: str):
     makes the watermark disappear entirely. The hero is a JPEG and goes
     through the usual passthrough.
     """
-    if name not in _assets:
-        from reportlab.lib.utils import ImageReader
+    from reportlab.lib.utils import ImageReader
 
-        from .exports import _image_box
+    from .exports import _image_box
 
-        path = COVER_DIR / name
-        try:
-            raw = path.read_bytes()
-            if name.endswith(".png"):
-                from PIL import Image
-
-                with Image.open(io.BytesIO(raw)) as probe:
-                    size = probe.size
-                _assets[name] = (ImageReader(io.BytesIO(raw)), size[0], size[1])
-            else:
-                _assets[name] = _image_box(raw)
-        except Exception:
-            _assets[name] = (None, 0, 0)
-    return _assets[name]
+    try:
+        if name not in _assets:
+            _assets[name] = (COVER_DIR / name).read_bytes()
+        if name.endswith(".png"):
+            reader = ImageReader(io.BytesIO(_assets[name]))
+            return (reader, *reader.getSize())
+        return _image_box(_assets[name])
+    except Exception:
+        return None, 0, 0
 
 
 def assets_ready() -> bool:

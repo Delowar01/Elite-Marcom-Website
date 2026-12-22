@@ -1578,6 +1578,19 @@ def _product_page(c, item: dict, photos: list[bytes], *, page_no: int, options: 
 
 # ---------------- the whole document ----------------
 
+def document_title(title: str) -> str:
+    """The title as a customer may read it.
+
+    It is the admin's, not the supplier's, but it is customer text on a
+    customer document and reaches the PDF's own metadata, so it goes through
+    the same boundaries as everything else.
+    """
+    from .jasani import without_supplier_name
+
+    return sanitize_catalogue_text(
+        without_supplier_name(clean_text(title, 120)), "name") or "Product Catalogue"
+
+
 class Document:
     """A catalogue being drawn, one page at a time.
 
@@ -1598,11 +1611,7 @@ class Document:
                      "market": market}
         self.opts.update(options or {})
         self.market = market
-        # the title is the admin's, not the supplier's, but it is customer
-        # text on a customer document and reaches the PDF's own metadata, so
-        # it goes through the same boundary as everything else
-        self.title = sanitize_catalogue_text(
-            clean_text(title, 120), "name") or "Product Catalogue"
+        self.title = document_title(title)
         self.count = count
         self.stock_at = stock_at
         self.stock_is_known = stock_is_known

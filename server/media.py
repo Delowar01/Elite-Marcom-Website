@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from . import config
+from .security import inside
 
 MEDIA_DIR = config.RUNTIME_DIR / "media"
 GLB_DIR = config.RUNTIME_DIR / "media" / "glb"
@@ -273,7 +274,7 @@ def media_file_path(name: str) -> Path | None:
     if not re.fullmatch(r"[0-9a-f]{16}\.webp", safe):
         return None
     p = MEDIA_DIR / safe
-    return p if p.is_file() else None
+    return p if p.is_file() and inside(MEDIA_DIR, p) else None
 
 
 def storage_usage() -> dict:
@@ -317,7 +318,7 @@ def override_for(rel_path: str) -> Path | None:
     if not override_name_ok(rel):
         return None
     p = (OVERRIDES_DIR / rel)
-    return p if p.is_file() else None
+    return p if p.is_file() and inside(OVERRIDES_DIR, p) else None
 
 
 def site_assets() -> list[dict]:

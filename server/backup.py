@@ -27,13 +27,19 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import shutil
 import sqlite3
+import tempfile
 import time
 import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+
+from . import config
+from .security import inside
 
 BACKUP_VERSION = 1
 MAX_RESTORE_BYTES = 80 * 1024 * 1024
@@ -42,6 +48,12 @@ MAX_RESTORE_BYTES = 80 * 1024 * 1024
 #: is a file of about 80 GB, which is what this is here to refuse.
 MAX_EXPANDED_BYTES = 400 * 1024 * 1024
 MAX_MEMBERS = 50_000
+#: The text of a backup is parsed into memory whole, where the smallest value
+#: costs far more than the two bytes it was written with, so it is limited in
+#: size and in how many values it holds. A shared catalogue of five hundred
+#: products is well under 2 MB and about 50,000 values.
+MAX_DATA_BYTES = 64 * 1024 * 1024
+MAX_DATA_VALUES = 5_000_000
 _MEDIA_NAME = re.compile(r"^[0-9a-f]{16}\.webp$")
 
 
@@ -87,7 +99,15 @@ def create() -> tuple[bytes, dict]:
         "publishes": [dict(r) for r in aa._connect().execute(
             "SELECT id, ts, by, pages FROM publishes ORDER BY id DESC LIMIT 20").fetchall()],
     }
-    shares = share_mod.backup_state()
+    # the media library comes first and the shared catalogues have what it
+    # leaves of a file that can still be restored
+    stored = [f for base, found in ((media.MEDIA_DIR, media.MEDIA_DIR.glob("*.webp")),
+                                    (media.OVERRIDES_DIR, media.OVERRIDES_DIR.rglob("*")))
+              for f in sorted(found) if f.is_file() and inside(base, f)
+              and f.stat().st_size <= 45 * 1024 * 1024]
+    room = MAX_RESTORE_BYTES - 10 * 1024 * 1024 - sum(f.stat().st_size for f in stored)
+    shares = share_mod.backup_state(max(share_mod.BACKUP_ASSET_BUDGET,
+                                        min(room, 2 * share_mod.BACKUP_ASSET_BUDGET)))
     payload["catalogueShares"] = shares["shares"]
     payload["catalogueAssets"] = shares["assets"]
     manifest["catalogueShares"] = shares["live"]
@@ -99,18 +119,13 @@ def create() -> tuple[bytes, dict]:
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("manifest.json", json.dumps(manifest, indent=1))
         z.writestr("data.json", json.dumps(payload, ensure_ascii=False, indent=1))
-        if media.MEDIA_DIR.exists():
-            for f in sorted(media.MEDIA_DIR.glob("*.webp")):
-                z.write(f, f"media/{f.name}")
-        overrides = media.OVERRIDES_DIR
-        if overrides.exists():
-            for f in sorted(overrides.rglob("*")):
-                if f.is_file() and f.stat().st_size <= 45 * 1024 * 1024:
-                    z.write(f, f"overrides/{f.relative_to(overrides).as_posix()}")
+        for f in stored:
+            z.write(f, f"media/{f.name}" if f.parent == media.MEDIA_DIR
+                    else f"overrides/{f.relative_to(media.OVERRIDES_DIR).as_posix()}")
         # content-addressed, so ten shares naming one photograph write it once
         for digest in shares["files"]:
-            f = share_mod.assets_dir() / f"{digest}.webp"
-            if f.exists():
+            f = share_mod.asset_path(digest)
+            if f is not None:
                 z.write(f, f"catalogue-assets/{digest}.webp")
         for name in shares["pdfs"]:
             f = share_mod.pdf_dir() / name
@@ -123,8 +138,13 @@ def create() -> tuple[bytes, dict]:
 
 # ---------------- reading a backup back ----------------
 
-_NOT_OURS = "This is not a valid Elite Marcom backup file."
+_NOT_OURS = "This is not a valid Elite Marcom backup file. Nothing was changed."
 _DAMAGED = "This backup file is damaged. Nothing was changed."
+_TOO_LARGE = "That backup file is too large once unpacked."
+_NOT_WRITTEN = ("The files in this backup could not be put in place, which can mean the disk "
+                "is full. Nothing was changed.")
+_NOT_UNDONE = ("The restore stopped and some files could not be put back where they were. They "
+               "were moved aside, not deleted, and the server log says where.")
 
 #: every table a backup carries as a list of rows
 _TABLES = ("content", "designs", "collections", "customPages", "jasaniHidden",
@@ -144,11 +164,31 @@ def _under(base: Path, rel: str) -> Path | None:
     if any(part in ("", ".", "..") for part in rel.split("/")):
         return None
     target = base / rel
-    try:
-        root, resolved = base.resolve(), target.resolve()
-    except (OSError, ValueError, RuntimeError):      # a loop, or a NUL byte
-        return None
-    return target if root in resolved.parents else None
+    return target if inside(base, target) else None
+
+
+def _unpacked(z: zipfile.ZipFile, name: str):
+    """A member's bytes, a piece at a time, and never more than it declares.
+
+    The declared size is what the limits are decided on and is only the
+    file's word for it: asked for "everything", `zipfile` unpacks first and
+    cuts to that size afterwards.
+    """
+    left = z.getinfo(name).file_size
+    with z.open(name) as f:
+        while left > 0 and (piece := f.read(min(left, 1024 * 1024))):
+            left -= len(piece)
+            yield piece
+
+
+def _text(z: zipfile.ZipFile, name: str):
+    """A JSON member, parsed, if it is small enough to hold."""
+    if z.getinfo(name).file_size > MAX_DATA_BYTES:
+        raise BackupError(_TOO_LARGE)
+    raw = b"".join(_unpacked(z, name))
+    if sum(raw.count(mark) for mark in (b",", b"{", b"[")) > MAX_DATA_VALUES:
+        raise BackupError(_TOO_LARGE)
+    return json.loads(raw)
 
 
 def _load(blob: bytes) -> tuple[zipfile.ZipFile, dict, dict]:
@@ -158,13 +198,16 @@ def _load(blob: bytes) -> tuple[zipfile.ZipFile, dict, dict]:
     try:
         z = zipfile.ZipFile(io.BytesIO(blob))
         members = z.infolist()
-        # a member is never read past the size it declares, so the declared
-        # sizes are a real bound rather than a promise
         if (len(members) > MAX_MEMBERS
                 or sum(m.file_size for m in members) > MAX_EXPANDED_BYTES):
-            raise BackupError("That backup file is too large once unpacked.")
-        manifest = json.loads(z.read("manifest.json"))
-        data = json.loads(z.read("data.json"))
+            raise BackupError(_TOO_LARGE)
+        # what this panel writes, and what `_unpacked` can hold to its size:
+        # the others unpack a whole block before they can be stopped
+        if any(m.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+               for m in members):
+            raise BackupError(_NOT_OURS)
+        manifest = _text(z, "manifest.json")
+        data = _text(z, "data.json")
         if not isinstance(manifest, dict) or not isinstance(data, dict):
             raise BackupError(_NOT_OURS)
         if manifest.get("version") != BACKUP_VERSION:
@@ -212,8 +255,10 @@ def _plan_files(z: zipfile.ZipFile) -> tuple[list[tuple[Path, str]], int, int, i
             return False
         if rel.lower().endswith(".svg"):
             # the same judgement the uploader makes; a backup of ours passes
+            if z.getinfo(name).file_size > media.LIBRARY_MAX_BYTES:
+                return False
             try:
-                media.check_svg(z.read(name))
+                media.check_svg(b"".join(_unpacked(z, name)))
             except media.MediaError:
                 return False
         return True
@@ -247,13 +292,30 @@ def _plan_files(z: zipfile.ZipFile) -> tuple[list[tuple[Path, str]], int, int, i
     return writes, library, shared, refused
 
 
-def _plan_rows(data: dict, by: str) -> tuple[list[tuple[str, list[tuple]]], int]:
-    """Every statement the restore will run, built before any of them does.
+def _setting_ok(key: str, raw: str) -> bool:
+    """Is this a value the setting can hold? The readers take its kind for
+    granted, and one of them answers on every page."""
+    from .admin_api import SETTINGS_KEYS
+
+    kind = ({**SETTINGS_KEYS, "brand.tokens": dict, "hero.config": dict,
+             "publish.scheduledAt": int, "backup.lastAt": int}).get(key)
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return kind is None or value is None or (
+        isinstance(value, kind) and not (kind is int and isinstance(value, bool)))
+
+
+def _plan_rows(data: dict, by: str) -> tuple[list[tuple[str, list[tuple]]], bytes, int]:
+    """Every statement the restore will run, and the rental inventory's file,
+    built before anything is changed.
 
     A row that is missing a column raises here, while there is still nothing
-    to undo.
+    to undo. One that has them all and holds something its readers could not
+    use is left out and counted.
     """
-    from . import content
+    from . import content, design
 
     now, who = int(time.time()), by[:200]
 
@@ -265,15 +327,23 @@ def _plan_rows(data: dict, by: str) -> tuple[list[tuple[str, list[tuple]]], int]
     # quietly take that page's place
     pages = [r for r in rows("customPages") if content.page_slug_ok(r["slug"])]
     pictures = [r for r in rows("media") if _MEDIA_NAME.fullmatch(str(r["file"]))]
-    refused = (len(rows("customPages")) - len(pages)) + (len(rows("media")) - len(pictures))
+    docs = [(r["page"], doc) for r in rows("designs")
+            if (doc := design.restored_doc(r["page"], r["doc"])) is not None]
+    settings = [r for r in rows("settings") if _setting_ok(r["key"], r["value"])]
+    rentals = [r for r in rows("rentals") if content.rental_ok(r)]
+    refused = sum(len(rows(key)) - len(kept) for key, kept in (
+        ("customPages", pages), ("media", pictures), ("designs", docs),
+        ("settings", settings), ("rentals", rentals)))
+    inventory = content.rentals_file(rentals) if rentals else b""
     return [
         ("DELETE FROM content", []),
         ("INSERT INTO content (page, key, lang, value, updated_at, updated_by)"
          " VALUES (?,?,?,?,?,?)",
-         [(r["page"], r["key"], r["lang"], r["value"], now, who) for r in rows("content")]),
+         [(r["page"], r["key"], r["lang"], content.clean_stored(r["key"], r["value"]), now, who)
+          for r in rows("content")]),
         ("DELETE FROM designs", []),
         ("INSERT INTO designs (page, doc, updated_at, updated_by) VALUES (?,?,?,?)",
-         [(r["page"], r["doc"], now, who) for r in rows("designs")]),
+         [(page, doc, now, who) for page, doc in docs]),
         ("DELETE FROM collection_items", []),
         ("INSERT INTO collection_items (collection, item_id, position, hidden,"
          " data, updated_at, updated_by) VALUES (?,?,?,?,?,?,?)",
@@ -294,22 +364,79 @@ def _plan_rows(data: dict, by: str) -> tuple[list[tuple[str, list[tuple]]], int]
         ("INSERT INTO settings (key, value, updated_at) VALUES (?,?,?)"
          " ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
          " updated_at=excluded.updated_at",
-         [(r["key"], r["value"], now) for r in rows("settings")]),
+         [(r["key"], r["value"], now) for r in settings]),
         ("DELETE FROM media", []),
         ("INSERT OR IGNORE INTO media (file, name, mime, bytes, width, height,"
          " alt, created_at, created_by) VALUES (?,?,?,?,?,?,?,?,?)",
          [(r["file"], r["name"], r["mime"], r["bytes"], r.get("width"),
            r.get("height"), r.get("alt", ""), r.get("created_at", now),
            r.get("created_by", "")) for r in pictures]),
-    ], refused
+    ], inventory, refused
+
+
+class _Swap:
+    """Files that go into place together, or not at all.
+
+    Each is written in full to a folder of its own first, which is where a
+    full disk shows itself, and only then moved over what is there; what was
+    there is kept until everything, the database included, has gone through.
+    """
+
+    def __init__(self) -> None:
+        config.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self.folder = Path(tempfile.mkdtemp(prefix=".restore-", dir=config.RUNTIME_DIR))
+        self.targets: list[Path] = []
+        self.moved: list[tuple[Path, Path | None]] = []      # target, what it replaced
+        self.made: list[Path] = []                           # folders that were not there
+        self.stuck = 0                                       # what undo could not put back
+
+    def add(self, target: Path, pieces) -> None:
+        with (self.folder / f"new-{len(self.targets)}").open("wb") as f:
+            f.writelines(pieces)
+        self.targets.append(target)
+
+    def put(self) -> None:
+        for n, target in enumerate(self.targets):
+            missing = [p for p in target.parents if not p.exists()]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.made += reversed(missing)
+            if target.is_dir():
+                raise IsADirectoryError(str(target))
+            old = self.folder / f"old-{n}" if target.exists() else None
+            if old is not None:
+                os.replace(target, old)
+            self.moved.append((target, old))
+            os.replace(self.folder / f"new-{n}", target)
+
+    def undo(self) -> None:
+        for target, old in reversed(self.moved):
+            try:
+                if old is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(old, target)
+            except OSError:
+                self.stuck += 1
+        if self.stuck:
+            print(f"[backup] {self.stuck} files left in {self.folder}", flush=True)
+        for folder in reversed(self.made):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass                      # something else has been put in it
+
+    def close(self) -> None:
+        if not self.stuck:
+            shutil.rmtree(self.folder, ignore_errors=True)
 
 
 def restore(blob: bytes, by: str) -> dict:
     """Replace panel-owned data with the backup's contents (admin accounts,
     sessions and customer submissions are never touched).
 
-    `refused` in the answer counts what the backup named and this did not put
-    back. A backup this panel made always answers 0.
+    All of it or none of it: whatever goes wrong, and whenever, the website is
+    left as it was. `refused` in the answer counts what the backup named and
+    this did not put back. A backup this panel made always answers 0.
     """
     from . import adminauth as aa
     from . import catalogue_share as share_mod
@@ -318,39 +445,45 @@ def restore(blob: bytes, by: str) -> dict:
     z, manifest, data = _load(blob)
     writes, library, shared, refused = _plan_files(z)
     try:
-        statements, dropped = _plan_rows(data, by)
+        statements, inventory, dropped = _plan_rows(data, by)
         shares, assets, unsafe = share_mod.checked_state(data.get("catalogueShares"),
                                                          data.get("catalogueAssets"))
     except (KeyError, TypeError, ValueError, OverflowError):
         raise BackupError(_NOT_OURS)
     refused += dropped + unsafe
-    with aa._lock:
-        conn = aa._connect()
+    files = None
+    try:
+        files = _Swap()
         try:
-            for sql, rows in statements:
-                if sql.startswith("DELETE"):
-                    conn.execute(sql)
-                else:
-                    conn.executemany(sql, rows)
-            # inside the transaction: a disk that fills up here must not leave
-            # rows describing pictures that never arrived
             for target, name in writes:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(z.read(name))
-            conn.commit()
-        except (sqlite3.Error, OverflowError):
-            conn.rollback()
-            raise BackupError(_NOT_OURS)
-        except BaseException:
-            conn.rollback()
-            raise
-    #: outside the big transaction on purpose: the share table is its own
-    #: store with its own files, and a failure here must not roll back the
-    #: website's content
-    share_result = share_mod.restore_state(shares, assets, by)
-    rentals = data.get("rentals")
-    if rentals:
-        content._write_rentals(rentals)
+                files.add(target, _unpacked(z, name))
+            if inventory:
+                files.add(content.RENTAL_RUNTIME, [inventory])
+            with aa._lock:
+                conn = aa._connect()
+                try:
+                    for sql, rows in statements:
+                        if sql.startswith("DELETE"):
+                            conn.execute(sql)
+                        else:
+                            conn.executemany(sql, rows)
+                    share_result = share_mod.write_state(conn, shares, assets)
+                    files.put()
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    finally:
+                        files.undo()
+                    raise
+        finally:
+            files.close()
+    except (OSError, sqlite3.OperationalError) as exc:
+        print(f"[backup] restore undone: {type(exc).__name__}", flush=True)
+        raise BackupError(_NOT_UNDONE if files and files.stuck else _NOT_WRITTEN)
+    except (sqlite3.Error, OverflowError, TypeError, ValueError):
+        raise BackupError(_NOT_UNDONE if files and files.stuck else _NOT_OURS)
+    share_mod.forget_all()
     info = _summary(manifest, data)
     info["restoredFiles"] = library
     info["restoredShareFiles"] = shared

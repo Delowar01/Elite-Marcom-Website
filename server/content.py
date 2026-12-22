@@ -358,6 +358,12 @@ def sanitize_rich(text: str) -> str:
     return s.result()
 
 
+def clean_stored(key: str, value: str) -> str:
+    """The whitelist a field's text goes through before it is stored, whether
+    it was typed or came back in a backup. Running it twice changes nothing."""
+    return sanitize_rich(value) if "<" in value and not key.startswith("seo.") else value
+
+
 _RICH_MARKER = re.compile(r"<(strong|em|b|i|u|br|ul|ol|li|a)\b", re.IGNORECASE)
 
 
@@ -374,9 +380,7 @@ def set_values(page: str, values: dict, lang: str, by: str) -> list[str]:
         for key, value in values.items():
             if key not in allowed:
                 raise ValueError(f"unknown field: {key[:60]}")
-            value = str(value or "").strip()[:2000]
-            if "<" in value and not key.startswith("seo."):
-                value = sanitize_rich(value)[:4000]
+            value = clean_stored(key, str(value or "").strip()[:2000])[:4000]
             if value:
                 conn.execute(
                     "INSERT INTO content (page, key, lang, value, updated_at, updated_by) "
@@ -891,6 +895,20 @@ def rentals_load() -> tuple[list[dict], str]:
     return [], "default"
 
 
+def rental_ok(item: dict) -> bool:
+    """Has this the shape the pages read? For an item that is already stored
+    somewhere — one that is typed or imported goes through `_clean_rental`."""
+    def texts(value) -> bool:
+        return value is None or (isinstance(value, list)
+                                 and all(isinstance(v, str) for v in value))
+
+    return (bool(_SLUG_RE.fullmatch(str(item.get("id") or "")))
+            and all(isinstance(item.get(k), str) and item[k] for k in ("name", "category"))
+            and all(isinstance(item.get(k) or "", str) for k in ("code", "image", "description"))
+            and all(texts(item.get(k)) for k in ("images", "tags", "specs"))
+            and isinstance(item.get("stockByMarket") or {}, dict))
+
+
 def _clean_rental(item: dict) -> dict:
     def s(key, maxlen, required=False):
         v = re.sub(r"\s+", " ", str(item.get(key) or "")).strip()[:maxlen]
@@ -964,9 +982,12 @@ def rentals_reset() -> bool:
         return False
 
 
+def rentals_file(products: list[dict]) -> bytes:
+    return json.dumps({"products": products}, ensure_ascii=False, indent=1).encode("utf-8")
+
+
 def _write_rentals(products: list[dict]) -> None:
     RENTAL_RUNTIME.parent.mkdir(parents=True, exist_ok=True)
     tmp = RENTAL_RUNTIME.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"products": products}, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
+    tmp.write_bytes(rentals_file(products))
     tmp.replace(RENTAL_RUNTIME)

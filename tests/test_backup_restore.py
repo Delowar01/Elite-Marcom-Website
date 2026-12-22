@@ -255,17 +255,256 @@ def content_rows() -> list[str]:
     {"content": [{"page": "index", "key": "k", "lang": "en", "value": {"a": 1}}]},
     {"rentals": {"not": "a list"}},
     {"catalogueShares": [{"token_hash": "x", "products": "many"}]},
+    # each of these used to fail only after the website had been replaced
+    {"catalogueShares": [share_row(expires_at={"a": 1})]},
+    {"catalogueShares": [share_row(expires_at="never")]},
+    {"catalogueShares": [share_row(revoked_at=[1])]},
+    {"catalogueShares": [share_row(stock_at={"a": 1})]},
+    {"catalogueShares": [share_row(id=10 ** 30)]},
+    {"catalogueShares": [share_row(title="\ud800")]},
+    {"catalogueShares": [], "catalogueAssets": [{"url_key": {"a": 1}, "hash": "a" * 64}]},
+    {"catalogueShares": [], "catalogueAssets": [{"url_key": "u", "hash": "a" * 64,
+                                                 "bytes": 10 ** 30}]},
+    {"rentals": [{"id": "rent-a", "name": "\ud800", "category": "x"}]},
 ])
 def test_a_malformed_backup_is_refused_and_leaves_everything_as_it_was(stores, data):
     """It used to delete the content table, trip over the row and leave the
     delete sitting in an open transaction for the next save to commit."""
     seed_content()
     logo = ("overrides/assets/logo.svg", SVG)
+    new = [{"page": "index", "key": "hero.title1", "lang": "en", "value": "Replaced"}]
     with pytest.raises(backup.BackupError):
-        backup.restore(archive([logo], **data), "test")
+        backup.restore(archive([logo], **{"content": new, **data}), "test")
     assert not aa._connect().in_transaction
     assert content_rows() == ["Kept"]
     assert media.override_for("assets/logo.svg") is None
+
+
+def on_disk(root) -> dict:
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and not p.name.startswith(("admin.db", "analytics.db"))}
+
+
+@pytest.mark.parametrize("members", [
+    [("overrides/assets/a.png", b"x"), ("overrides/assets/a.png/b.png", b"y")],
+    [("overrides/assets/" + "a" * 300 + ".png", b"x")],
+    [("overrides/assets/folder.png", b"x")],          # a folder already has that name
+], ids=["a file and a folder", "a name too long", "a folder in the way"])
+def test_files_go_into_place_together_or_not_at_all(stores, members):
+    """A picture written before the one that failed used to stay replaced."""
+    seed_content()
+    picture = media.MEDIA_DIR / "0123456789abcdef.webp"
+    inside = media.OVERRIDES_DIR / "assets" / "folder.png" / "kept.png"
+    for path in (picture, inside):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"kept")
+    before = on_disk(stores)
+    new = [{"page": "index", "key": "hero.title1", "lang": "en", "value": "Replaced"}]
+    c, head = signed_in()
+    r = c.post("/api/admin/backup/restore", headers=head, data={"confirm": "RESTORE"}, files={
+        "file": ("b.zip", archive([("media/0123456789abcdef.webp", b"replaced"), *members],
+                                  content=new), "application/zip")})
+    assert r.status_code == 400 and "Nothing was changed" in r.json()["detail"]
+    assert on_disk(stores) == before and content_rows() == ["Kept"]
+    assert aa._connect().execute(
+        "SELECT COUNT(*) FROM audit WHERE action='backup.restore_refused'").fetchone()[0] == 1
+
+
+def test_a_disk_that_fills_up_part_way_changes_nothing(stores, monkeypatch):
+    seed_content()
+    picture = media.MEDIA_DIR / "0123456789abcdef.webp"
+    picture.parent.mkdir(parents=True)
+    picture.write_bytes(b"kept")
+    before, calls, real = on_disk(stores), [], backup.os.replace
+
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) == 3:
+            raise OSError(28, "No space left on device")
+        real(src, dst)
+
+    monkeypatch.setattr(backup.os, "replace", replace)
+    with pytest.raises(backup.BackupError, match="Nothing was changed"):
+        backup.restore(archive([("media/0123456789abcdef.webp", b"replaced"),
+                                ("media/1123456789abcdef.webp", b"new")], content=[]), "test")
+    assert on_disk(stores) == before and content_rows() == ["Kept"]
+
+
+def test_what_cannot_be_put_back_is_kept_and_not_thrown_away(stores, monkeypatch, capsys):
+    """The disk goes for good half way: the only copy of the old picture is
+    the one that was moved aside."""
+    picture = media.MEDIA_DIR / "0123456789abcdef.webp"
+    picture.parent.mkdir(parents=True)
+    picture.write_bytes(b"kept")
+    calls, real = [], backup.os.replace
+
+    def replace(src, dst):
+        calls.append(dst)
+        if len(calls) > 1:
+            raise OSError(5, "Input/output error")
+        real(src, dst)
+
+    monkeypatch.setattr(backup.os, "replace", replace)
+    with pytest.raises(backup.BackupError, match="moved aside"):
+        backup.restore(archive([("media/0123456789abcdef.webp", b"replaced")]), "test")
+    aside = [p for p in (stores / "runtime").glob(".restore-*/old-*")]
+    assert [p.read_bytes() for p in aside] == [b"kept"]
+    assert aside[0].parent.name in capsys.readouterr().out
+
+
+# ---------------- a row that would break the site later ----------------
+
+def everything_answers(c) -> list:
+    """The addresses that read what a backup carries, and any that fail."""
+    broken = []
+    for url in ("/", "/rental", "/api/rentals/products", "/api/site/hero", "/api/site/announcement",
+                "/theme-custom.css", "/sitemap.xml", f"/catalogue/{TOKEN}",
+                f"/catalogue/{TOKEN}/index.json", f"/catalogue/{TOKEN}/p/0.json",
+                "/api/admin/operations", "/api/admin/backup", "/api/admin/pages",
+                "/api/admin/pages/index", "/api/admin/settings", "/api/admin/brand",
+                "/api/admin/email", "/api/admin/insights", "/api/admin/media",
+                "/api/admin/rentals", "/api/admin/jasani/catalogue/shares"):
+        security.limiter._hits.clear()
+        r = c.get(url)
+        if r.status_code >= 500:
+            broken.append((url, r.status_code))
+    try:
+        content.publish_all("test")
+    except Exception as exc:
+        broken.append(("publish", repr(exc)))
+    return broken
+
+
+def snap(**product) -> dict:
+    return share_row(snapshot=json.dumps({"products": [{"name": "Bottle", **product}]}))
+
+
+@pytest.mark.parametrize("data", [
+    *({"catalogueShares": [share_row(snapshot=text)]} for text in (
+        '{"products":[1]}', '{"products":{"a":1}}', "[1]", "not json", "[" * 200_000,
+        '{"products":[],"options":5}', '{"products":[],"title":5}')),
+    *({"catalogueShares": [snap(**bad)]} for bad in (
+        {"name": 5}, {"specs": [["a", "b", "c"]]}, {"specs": 5}, {"cats": 5}, {"cats": [5]},
+        {"img": 5}, {"img": [{}]}, {"qty": "x"}, {"stockState": []}, {"desc": 5}, {"code": {}})),
+    *({"designs": [{"page": "index", "doc": doc}]} for doc in (
+        "[1]", "not json", '{"elements":[1]}', '{"elements":{"main":{"styles":[1]}}}',
+        '{"sections":{"added":[1]}}', '{"sections":{"order":5}}',
+        '{"sections":{"added":[{"id":"a1","template":"nope"}]}}',
+        '{"elements":{"main":{"styles":{"base":{"color":"red;}</style><h1>x"}}}}')),
+    *({"settings": [{"key": k, "value": v}]} for k, v in (
+        ("site.languages", "5"), ("brand.tokens", "[1]"), ("hero.config", "[1]"),
+        ("publish.scheduledAt", '"x"'), ("backup.lastAt", '"x"'), ("announce.startsAt", "[]"),
+        ("analytics.retentionDays", '"x"'), ("notify.emails", "5"), ("announce.text", "not json"))),
+    *({"rentals": [row]} for row in (
+        {"x": 1}, {"id": "rent-a", "name": 5, "category": "x"},
+        {"id": "rent-a", "name": "A", "category": "x", "images": 5},
+        {"id": "rent-a", "name": "A", "category": "x", "tags": [{}]},
+        {"id": "rent-a", "name": "A", "category": "x", "stockByMarket": 5},
+        {"id": "../x", "name": "A", "category": "x"})),
+], ids=lambda d: json.dumps(d)[:70])
+def test_a_row_of_the_wrong_shape_is_left_out_and_counted(stores, data):
+    """Accepted without a word, each of these broke a page, publishing or the
+    next backup."""
+    info = backup.restore(archive(**data), "test")
+    assert info["refused"] == 1
+    c, _ = signed_in()
+    c = TestClient(app, cookies=c.cookies, raise_server_exceptions=False)
+    assert everything_answers(c) == []
+
+
+def test_a_share_already_stored_in_the_wrong_shape_does_not_stop_a_backup(stores):
+    cs.restore_state([share_row()], [], "test")
+    with aa._lock:
+        aa._connect().execute("UPDATE catalogue_shares SET snapshot=?", ('{"products":[1]}',))
+        aa._connect().commit()
+    cs._SNAPSHOTS.clear()
+    assert backup.create()[1]["catalogueShares"] == 1
+    assert TestClient(app).get(f"/catalogue/{TOKEN}/index.json").json()["items"] == []
+
+
+def test_restored_text_is_held_to_the_same_whitelist_as_typed_text(stores):
+    rows = [{"page": "index", "key": "hero.lead", "lang": "en",
+             "value": 'Good <strong>work</strong> &amp; <img src=x onerror=alert(1)><script>x()</script>'}]
+    doc = {"elements": {"main": {"text": "<b>Bold</b><iframe src=x></iframe>"}}, "sections": {}}
+    backup.restore(archive(content=rows, designs=[{"page": "index", "doc": json.dumps(doc)}]), "test")
+    assert content_rows() == ["Good <strong>work</strong> &amp; x()"]
+    from server import design
+    assert design.get_doc("index")["elements"]["main"]["text"] == "<b>Bold</b>"
+
+
+# ---------------- what a small file may cost ----------------
+
+def test_only_the_compression_this_panel_writes_is_read(stores):
+    for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", method) as z:
+            z.writestr("manifest.json", json.dumps({"version": 1}))
+            z.writestr("data.json", "{}")
+        with pytest.raises(backup.BackupError):
+            backup.inspect(buf.getvalue())
+
+
+def test_a_member_is_never_unpacked_past_the_size_it_declares(stores):
+    """The declared size is the attacker's word for it. Here 13 bytes are
+    declared, with the right checksum for them, and 64 MB follow."""
+    import struct
+    import tracemalloc
+    import zlib
+
+    first = b'{"version":1}'
+    packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = packer.compress(first + b" " * (64 * 1024 * 1024)) + packer.flush()
+    name, crc = b"manifest.json", zlib.crc32(first)
+    local = struct.pack("<4s5H3I2H", b"PK\3\4", 20, 0, 8, 0, 33, crc, len(packed), len(first),
+                        len(name), 0) + name + packed
+    data = b"{}"
+    second = struct.pack("<4s5H3I2H", b"PK\3\4", 20, 0, 0, 0, 33, zlib.crc32(data), 2, 2, 9, 0) \
+        + b"data.json" + data
+
+    def entry(method, body_crc, size, full, label, offset):
+        return struct.pack("<4s6H3I5H2I", b"PK\1\2", 20, 20, 0, method, 0, 33, body_crc, size, full,
+                           len(label), 0, 0, 0, 0, 0, offset) + label
+
+    index = entry(8, crc, len(packed), len(first), name, 0) \
+        + entry(0, zlib.crc32(data), 2, 2, b"data.json", len(local))
+    blob = local + second + index + struct.pack(
+        "<4s4H2IH", b"PK\5\6", 0, 0, 2, 2, len(index), len(local) + len(second), 0)
+    tracemalloc.start()
+    try:
+        backup.inspect(blob)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 * 1024 * 1024
+
+
+def test_the_text_of_a_backup_has_its_own_limits(stores, monkeypatch):
+    monkeypatch.setattr(backup, "MAX_DATA_BYTES", 1000)
+    with pytest.raises(backup.BackupError, match="too large"):
+        backup.inspect(archive(x="a" * 2000))
+    monkeypatch.undo()
+    monkeypatch.setattr(backup, "MAX_DATA_VALUES", 1000)
+    with pytest.raises(backup.BackupError, match="too large"):
+        backup.inspect(archive(x=[{}] * 2000))
+
+
+# ---------------- a link planted in a store ----------------
+
+def test_a_symlink_in_a_store_is_neither_served_nor_carried(stores):
+    secret = stores / "secret.txt"
+    secret.write_text("TOPSECRET")
+    digest = "a" * 64
+    for path in (cs.pdf_dir() / "share-7.pdf", cs.assets_dir() / f"{digest}.webp",
+                 media.MEDIA_DIR / "0123456789abcdef.webp", media.OVERRIDES_DIR / "assets" / "x.png"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(secret)
+    cs.restore_state([snap(img=[digest])], [], "test")
+    c = TestClient(app)
+    for url in (f"/catalogue/{TOKEN}/pdf", f"/catalogue/{TOKEN}/i/{digest}.webp",
+                "/media/0123456789abcdef.webp", "/assets/x.png"):
+        assert b"TOPSECRET" not in c.get(url).content, url
+    z = zipfile.ZipFile(io.BytesIO(backup.create()[0]))
+    assert [n for n in z.namelist() if b"TOPSECRET" in z.read(n)] == []
 
 
 def test_a_damaged_archive_is_noticed_before_anything_is_written(stores):
@@ -336,6 +575,54 @@ def test_a_real_backup_round_trips_every_store(stores):
     assert r.status_code == 200 and r.content == b"%PDF-1.4 the document"
 
 
+def test_what_the_site_ships_with_and_what_the_panel_saves_both_come_back(stores):
+    """The checks on the way in must not refuse a thing we wrote ourselves."""
+    from server import design
+
+    design.set_doc("index", {
+        "elements": {"main": {"styles": {"base": {"padding-top": "20px"}}, "text": "A <b>b</b> &amp; c",
+                              "hidden": {"mobile": True}, "anim": {"type": "none"}}},
+        "sections": {"added": [{"id": "a1", "from": {"page": "about", "sec": "s1"}},
+                               {"id": "a2", "template": "blank",
+                                "children": [{"id": "e1", "template": "heading"}]}],
+                     "order": ["a2", "s0", "a1"], "removed": ["s2"]}}, "test")
+    content.set_values("index", {"hero.lead": "Fish &amp; <strong>chips</strong> < 5"}, "en", "test")
+    media.save_brand_tokens({"orange": "#ff0000", "radius": 1.2, "theme": "dark"})
+    media.save_hero_config({"camz": 5})
+    aa.setting_set("site.languages", ["en", "ar"])
+    aa.setting_set("notify.emails", ["a@b.co"])
+    aa.setting_set("jasani.hideZeroStock.ksa", True)
+    shipped = content.rentals_load()[0]
+    assert shipped
+    tables = ("content", "designs", "settings")
+    keep = lambda: {t: [tuple(r)[:4] for r in aa._connect().execute(  # noqa: E731
+        f"SELECT {'page, key, lang, value' if t == 'content' else 'page, doc' if t == 'designs' else 'key, value'}"
+        f" FROM {t} ORDER BY 1, 2")] for t in tables}
+    before, blob = keep(), backup.create()[0]
+    with aa._lock:
+        for t in tables:
+            aa._connect().execute(f"DELETE FROM {t}")
+        aa._connect().commit()
+    info = backup.restore(blob, "test")
+    assert info["refused"] == 0 and keep() == before
+    assert content.rentals_load() == (shipped, "custom")
+
+
+def test_share_documents_use_the_room_the_library_leaves(stores, monkeypatch):
+    """A catalogue document grew with the back cover; a dozen small ones no
+    longer fitted a fixed 30 MB beside an almost empty media library."""
+    rows = [share_row(id=n, token_hash=f"hash-{n}", pdf_file=f"share-{n}.pdf", created_at=n)
+            for n in range(1, 13)]
+    for n in range(1, 13):
+        (cs.pdf_dir() / f"share-{n}.pdf").write_bytes(b"%PDF" + b"\0" * (4_400_000 - 4))
+    cs.restore_state(rows, [], "test")
+    assert "catalogueSharesTrimmed" not in backup.create()[1]
+    media.MEDIA_DIR.mkdir(parents=True)
+    with (media.MEDIA_DIR / "0123456789abcdef.webp").open("wb") as f:
+        f.truncate(45 * 1024 * 1024)
+    assert backup.create()[1]["catalogueSharesTrimmed"]["pdfs"] == 5
+
+
 def test_a_backup_from_before_shared_catalogues_leaves_live_links_alone(stores):
     cs.restore_state([share_row()], [], "test")
     info = backup.restore(archive(content=[]), "test")
@@ -367,6 +654,21 @@ def test_the_larger_allowance_is_for_people_who_are_signed_in(stores, path):
     r = TestClient(app).post(path, content=b"0" * (9 * 1024 * 1024),
                              headers={"content-type": "multipart/form-data; boundary=x"})
     assert r.status_code == 413
+
+
+@pytest.mark.parametrize("path", ["/api/admin/backup/restore", "/api/admin/jasani/items",
+                                  "/api/insights/collect"])
+def test_a_body_that_does_not_say_how_long_it_is_is_not_read(stores, path):
+    """The cap is decided on the declared length, so there has to be one."""
+    sent = []
+
+    def body():
+        for _ in range(20):
+            sent.append(1)
+            yield b"0" * (1024 * 1024)
+
+    r = TestClient(app).post(path, content=body(), headers={"content-type": "application/json"})
+    assert r.status_code == 411
 
 
 def test_restoring_needs_the_permission_the_confirmation_and_the_csrf_token(stores):

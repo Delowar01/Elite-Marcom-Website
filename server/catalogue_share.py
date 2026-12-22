@@ -46,6 +46,7 @@ import time
 
 from . import catalogue as cat
 from . import config
+from .security import inside
 
 #: 16 bytes of `secrets` — 128 bits, URL-safe, 22 characters.
 TOKEN_BYTES = 16
@@ -126,7 +127,7 @@ def asset_path(name: str):
     if not _HASH_RE.fullmatch(stem):
         return None
     path = assets_dir() / f"{stem}.webp"
-    return path if path.exists() else None
+    return path if path.exists() and inside(assets_dir(), path) else None
 
 
 def pdf_path(row):
@@ -138,7 +139,8 @@ def pdf_path(row):
     unlinked when a share is revoked.
     """
     name = str(row["pdf_file"] or "")
-    return pdf_dir() / name if pdf_name_ok(name) else None
+    path = pdf_dir() / name
+    return path if pdf_name_ok(name) and inside(pdf_dir(), path) else None
 
 
 # ---------------- tokens ----------------
@@ -407,8 +409,7 @@ async def _build(job: dict, rows: list[dict], *, market: str, title: str,
     """
     from . import jasani
 
-    clean_title = cat.sanitize_catalogue_text(
-        cat.clean_text(title, 120), "name") or cat.DEFAULT_TITLE
+    clean_title = cat.document_title(title)
     doc = None
     if allow_pdf:
         doc = cat.Document(market=market, title=clean_title, count=len(rows),
@@ -694,17 +695,55 @@ def snapshot_of(row: dict) -> dict:
     return _parse_snapshot(raw)
 
 
-def _parse_snapshot(raw) -> dict:
+def _snapshot_ok(data) -> bool:
+    """Is this the shape `snapshot_product` and `_insert` write?
+
+    Everything that reads a snapshot takes the shape for granted, on a public
+    page and while the next backup is being made, and the row may have come
+    out of an uploaded file.
+    """
+    def text(v) -> bool:
+        return v is None or isinstance(v, str)
+
+    def texts(v) -> bool:
+        return v is None or (isinstance(v, list) and all(isinstance(x, str) for x in v))
+
+    def spec(v) -> bool:
+        return (isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)
+                and isinstance(v[1], (str, int, float)))
+
+    def product(p) -> bool:
+        return (isinstance(p, dict)
+                and all(text(p.get(k)) for k in ("name", "code", "desc", "stockState",
+                                                 "stockLabel", "stockFigure", "stockText"))
+                and texts(p.get("cats")) and texts(p.get("img"))
+                and isinstance(p.get("qty") or 0, (int, float))
+                and isinstance(p.get("specs") or [], list) and all(map(spec, p.get("specs") or [])))
+
+    return (isinstance(data, dict) and text(data.get("title")) and text(data.get("market"))
+            and isinstance(data.get("options") or {}, dict)
+            and isinstance(data.get("products") or [], list)
+            and all(map(product, data.get("products") or [])))
+
+
+def _loads(raw) -> dict | None:
+    """A stored snapshot, or None when it is not one."""
     try:
         data = json.loads(raw or "{}")
-    except (TypeError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return data if _snapshot_ok(data) else None
+
+
+def _parse_snapshot(raw) -> dict:
+    data = _loads(raw)
+    if data is None:
         return {}
     from .jasani import without_supplier_name as clean
 
     #: a share made before product text stopped naming its supplier is cleaned
     #: as it is read; the stored record stays exactly as it was frozen
+    data["title"] = clean(data.get("title") or "")
     for item in data.get("products") or []:
         item["name"] = clean(item.get("name") or "") or item.get("code") or "Product"
         if item.get("desc"):
@@ -747,7 +786,7 @@ def index_payload(row: dict) -> dict:
             small["cats"] = item["cats"]
         items.append(small)
     return {
-        "title": data.get("title") or row.get("title") or cat.DEFAULT_TITLE,
+        "title": data.get("title") or cat.document_title(row.get("title") or ""),
         "market": data.get("market") or row.get("market") or "",
         "stockAt": data.get("stockAt"),
         "stockKnown": bool(data.get("stockKnown", True)),
@@ -1062,7 +1101,8 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None
 
     Raises `ValueError` or `TypeError` on a row that is not a share at all,
     before anything has been written. A share naming a document it could not
-    have been given keeps its page and loses its Download button.
+    have been given keeps its page and loses its Download button; one whose
+    catalogue cannot be read has nothing to open and is left out.
     """
     if shares is None:
         return None, [], 0
@@ -1073,10 +1113,15 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None
         row = dict(r)
         for key in ("id", "products", "pdf_bytes", "created_at", "views"):
             row[key] = int(row.get(key) or 0)
+        for key in ("stock_at", "expires_at", "revoked_at", "last_viewed_at"):
+            row[key] = int(row[key]) if row.get(key) else None
         for key in ("token_hash", "title", "market", "options", "snapshot",
                     "pdf_file", "created_by", "revoked_by"):
             if not isinstance(row.get(key) or "", str):
                 raise ValueError(key)
+        if _loads(row.get("snapshot")) is None:
+            refused += 1
+            continue
         if row.get("pdf_file") and not pdf_name_ok(row["pdf_file"]):
             row["pdf_file"], row["pdf_bytes"] = "", 0
             refused += 1
@@ -1105,42 +1150,55 @@ def restore_state(shares: list[dict] | None, assets: list[dict] | None,
     """
     from . import adminauth as aa
 
-    if shares is None:
-        return {"shares": 0, "assets": 0, "skipped": True}
     shares, assets, _ = checked_state(shares, assets)
-    now = int(time.time())
     with aa._lock:
         conn = aa._connect()
         try:
-            conn.execute("DELETE FROM catalogue_shares")
-            for r in shares:
-                conn.execute(
-                    "INSERT OR REPLACE INTO catalogue_shares (id, token_hash, title, "
-                    "market, products, options, snapshot, stock_at, allow_pdf, "
-                    "pdf_file, pdf_bytes, created_at, created_by, expires_at, "
-                    "revoked_at, revoked_by, views, last_viewed_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (r.get("id"), r["token_hash"], r.get("title", ""), r.get("market", ""),
-                     int(r.get("products") or 0), r.get("options") or "{}",
-                     r.get("snapshot") or "", r.get("stock_at"),
-                     1 if r.get("allow_pdf") else 0, r.get("pdf_file") or "",
-                     int(r.get("pdf_bytes") or 0), int(r.get("created_at") or now),
-                     r.get("created_by") or "", r.get("expires_at"), r.get("revoked_at"),
-                     r.get("revoked_by") or "", int(r.get("views") or 0),
-                     r.get("last_viewed_at")))
-            conn.execute("DELETE FROM catalogue_assets")
-            for a in assets:
-                conn.execute(
-                    "INSERT OR REPLACE INTO catalogue_assets (url_key, hash, bytes, "
-                    "fetched_at, last_used_at) VALUES (?,?,?,?,?)",
-                    (a["url_key"], a["hash"], int(a.get("bytes") or 0),
-                     int(a.get("fetched_at") or 0), int(a.get("last_used_at") or now)))
+            result = write_state(conn, shares, assets)
             conn.commit()
         except BaseException:
             conn.rollback()                  # never half a table of links
             raise
+    forget_all()
+    return result
+
+
+def forget_all() -> None:
+    """Drop what is remembered about shares: the table under it was replaced."""
     _SNAPSHOTS.clear()
     _HASHES.clear()
+
+
+def write_state(conn, shares: list[dict] | None, assets: list[dict]) -> dict:
+    """The statements of `restore_state`, for rows `checked_state` has passed.
+    The caller holds the lock and commits, so a backup restores its links and
+    the website in one transaction."""
+    if shares is None:
+        return {"shares": 0, "assets": 0, "skipped": True}
+    now = int(time.time())
+    conn.execute("DELETE FROM catalogue_shares")
+    for r in shares:
+        conn.execute(
+            "INSERT OR REPLACE INTO catalogue_shares (id, token_hash, title, "
+            "market, products, options, snapshot, stock_at, allow_pdf, "
+            "pdf_file, pdf_bytes, created_at, created_by, expires_at, "
+            "revoked_at, revoked_by, views, last_viewed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (r.get("id"), r["token_hash"], r.get("title") or "", r.get("market") or "",
+             int(r.get("products") or 0), r.get("options") or "{}",
+             r.get("snapshot") or "", r.get("stock_at"),
+             1 if r.get("allow_pdf") else 0, r.get("pdf_file") or "",
+             int(r.get("pdf_bytes") or 0), int(r.get("created_at") or now),
+             r.get("created_by") or "", r.get("expires_at"), r.get("revoked_at"),
+             r.get("revoked_by") or "", int(r.get("views") or 0),
+             r.get("last_viewed_at")))
+    conn.execute("DELETE FROM catalogue_assets")
+    for a in assets:
+        conn.execute(
+            "INSERT OR REPLACE INTO catalogue_assets (url_key, hash, bytes, "
+            "fetched_at, last_used_at) VALUES (?,?,?,?,?)",
+            (a["url_key"], a["hash"], int(a.get("bytes") or 0),
+             int(a.get("fetched_at") or 0), int(a.get("last_used_at") or now)))
     return {"shares": len(shares), "assets": len(assets), "skipped": False}
 
 

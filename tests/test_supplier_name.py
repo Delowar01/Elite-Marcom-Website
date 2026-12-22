@@ -12,6 +12,7 @@ import io
 import json
 import pathlib
 import re
+import time
 import zipfile
 
 import pytest
@@ -80,6 +81,23 @@ def named(tmp_path, monkeypatch):
     ("Jasani / Giftology", "Giftology"),
     ("NAPIER - MagCase - Navy Blue", "NAPIER - MagCase - Navy Blue"),
     ("Pen, 24-pack (blue)", "Pen, 24-pack (blue)"), ("", ""),
+    # what stands at either end of the value is the product's, not a joiner
+    ("JASANI - Power Bank 10000", "Power Bank 10000"),
+    ("JASANI - Set of 24", "Set of 24"), ("JASANI - Diary 2027", "Diary 2027"),
+    ("Jasani USB Hub", "USB Hub"), ("blue bottle by Jasani", "blue bottle"),
+    ("Jasani umbrella", "umbrella"), ("Notebook A4 Jasani", "Notebook A4"),
+    ("JASANI \u2013 Eco Bottle", "Eco Bottle"), ("Eco Bottle \u00b7 Jasani", "Eco Bottle"),
+    ("Jasani -5\u00b0C Cool Bag", "-5\u00b0C Cool Bag"), ("Cooler: -5 to 40, Jasani", "Cooler: -5 to 40"),
+    ("Bottle - Jasani - Red", "Bottle - Red"), ("Bottle, Jasani, Red", "Bottle, Red"),
+    ("Bottle - JasaniJasani Jasani Red Jasani", "Bottle - Red"),
+    ("Bottle (Jasani, Dubai)", "Bottle (Dubai)"), ("Brand: Jasani / Giftology", "Brand: Giftology"),
+    # however it is written, and however it is joined to something else
+    ("AlJasani Bottle", "Bottle"), ("Al-Jasani Bottle", "Bottle"), ("_Jasani_ Bottle", "Bottle"),
+    ("ByJasani Bottle", "Bottle"), ("JASANI\u00ae Bottle", "Bottle"), ("jasani_uae bottle", "bottle"),
+    ("Eco Bottle for Jasani", "Eco Bottle"), ("Eco Bottle (by Jasani LLC)", "Eco Bottle"),
+    # an address goes whole, never leaving half of itself behind
+    ("https://www.jasani.ae/shop/eco", ""), ("Bottle https://www.jasani.ae/x", "Bottle"),
+    ("sales@uae.jasani.ae", ""), ("Bottle (www.giftsksa.com)", "Bottle"),
 ])
 def test_a_short_value_loses_the_name_and_nothing_else(raw, shown):
     assert jasani.without_supplier_name(raw) == shown
@@ -90,6 +108,48 @@ def test_a_description_loses_the_sentence_and_keeps_the_rest():
            "for more!\nCapacity 500 ml. Weighs 0.5 kg.")
     assert jasani.without_supplier_name(raw, prose=True) == (
         "Keeps water cold all day.\nCapacity 500 ml. Weighs 0.5 kg.")
+
+
+@pytest.mark.parametrize("text", ["a." * 40_000, "jasani" + " " * 80_000 + "x", "- " * 40_000 + "jasani",
+                                  "(" * 80_000 + "jasani", "jasani " * 12_000, "a" * 80_000 + "@"])
+@pytest.mark.parametrize("prose", [False, True])
+def test_no_text_is_slow_to_clean(text, prose):
+    """A link sent earlier is cleaned while its reader waits."""
+    started = time.perf_counter()
+    jasani.without_supplier_name(text, prose=prose)
+    assert time.perf_counter() - started < 0.5
+
+
+def test_a_snapshot_is_cleaned_once_and_not_on_every_read(named, monkeypatch):
+    products = jasani._read_cache("ksa")["products"]
+    jasani._write_cache("ksa", products, STOCK_AT, STOCK_AT)
+    monkeypatch.setattr(jasani, "_unname", lambda p: pytest.fail("cleaned again"))
+    assert jasani._read_cache("ksa")["products"][0]["name"] == "Eco Bottle - Navy Blue"
+
+
+def test_the_first_answer_after_a_cold_start_does_not_say_it(named, tmp_path, monkeypatch):
+    """Nothing is stored yet, so this one does not come through the snapshot."""
+    (tmp_path / "giveaways-ksa.json").unlink()
+
+    async def products(market, manual=False):
+        return [dict(p) for p in named]
+
+    async def stock(market, rows, manual=False):
+        return None
+
+    monkeypatch.setattr(jasani, "_fetch_products", products)
+    monkeypatch.setattr(jasani, "_apply_stock", stock)
+    res = client.get("/api/giveaways/products?country=ksa")
+    assert res.json()["state"] == "live" and len(res.json()["products"]) == 2
+    assert not said(res.text)
+
+
+def test_an_item_hidden_before_this_does_not_say_it_either(named):
+    jasani.set_item_hidden("ksa", "2000", True, code="ITGL 2000", name="JASANI - Eco Bottle", by="x")
+    try:
+        assert jasani.hidden_items("ksa")[0]["name"] == "Eco Bottle"
+    finally:
+        jasani.set_item_hidden("ksa", "2000", False, by="x")
 
 
 def test_a_product_always_keeps_a_name(named):

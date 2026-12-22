@@ -85,9 +85,11 @@ documentation). Non-negotiable rules from it:
   permissions, `/api/admin/jasani/…`, the environment variables, the tables,
   the log tags and the audit's stored action names keep theirs — the panel
   translates the last through `auditName`. A product's own text loses the name
-  in `_read_cache` (`without_supplier_name`: a word from a short value, the
-  whole sentence from a description), and a share made earlier is cleaned as
-  it is read. `tests/test_supplier_name.py` reads every surface. Still
+  on the way into the snapshot (`_write_cache` → `_unname` →
+  `without_supplier_name`: a word from a short value and nothing else of it,
+  the whole sentence from a description); a snapshot from older rules is
+  cleaned as it is read, so raise `_TEXT_RULES` when the cleaning changes. A
+  share made earlier is cleaned as it is read. `tests/test_supplier_name.py` reads every surface. Still
   supplier-hosted: the picture addresses, and a printing manual when the
   supplier's own PDF is what we pass on.
 - **Internal-only supplier fields.** `blocked_qty` and `list_price` are
@@ -1222,8 +1224,11 @@ documentation). Non-negotiable rules from it:
   **A backup is an uploaded file, so nothing in it is trusted** — not a member
   name and not a row. `_load` checks the size, the expanded size, the checksums
   and the shape; `_plan_files` gives every member a place through `_under` (or
-  refuses it); `_plan_rows` builds every statement; and only then does
-  `restore` change anything, in one transaction. A stored path is checked again
+  refuses it); `_plan_rows` builds every statement, leaving out a row its
+  readers could not use; and only then does `restore` change anything: every
+  table in one transaction, every file through `_Swap`, all of it or none of
+  it. Read a member through `_unpacked`, never `z.read`, which unpacks before
+  it looks at the size. A stored path is checked again
   where it is *used* (`catalogue_share.pdf_path`, `media.override_name_ok`,
   `content.page_slug_ok`), because a row can arrive by restore. A new store in
   the backup needs all of this. What was refused is counted (`refused`), shown

@@ -866,32 +866,91 @@ def _cache_file(market: str) -> Any:
 # Ours to know and nobody's to read. The integration keeps every identifier it
 # has; a product's own text does not get to say who supplied it.
 
-_SUPPLIER_NAME = re.compile(
-    r"(?:\b(?:by|from)\s+)?(?:\b[\w.+-]+@|\bwww\.)?\b(?:jasani|giftsksa)\w*"
-    r"(?:\.(?:ae|com)\b(?:/\S*)?)?(?:['\u2019]s\b)?(?:\s+l\.?l\.?c\b\.?)?", re.I)
-_JOINERS = r"-\u2013\u2014/|,:;&\u00b7"
 #: a picture's address and an identifier are not text we show
 _NOT_TEXT = frozenset({"id", "code", "barcode", "market", "image", "images", "videos",
                        "templateId", "parentId", "hsCode", "stock"})
+#: what joins one part of a short value to the next
+_JOINERS = "-\u2013\u2014/|,:;&\u00b7"
+_EDGE = " " + _JOINERS
+_ENDS = re.compile(r"([,;|()\[\]]+)")
+_JOINTS = re.compile(rf"([{re.escape(_JOINERS)}]+)")
+#: a joiner standing against the gap, or alone between two spaces; the minus
+#: of "-5\u00b0C" is neither, and stays
+_LEAD = re.compile(rf"[{re.escape(_JOINERS)}]*(?: [{re.escape(_JOINERS)}]+(?= |$))* ?")
+_ADDRESS = re.compile(r"://|@|www\.|\.(?:ae|com)\b", re.I)
+_LED_BY = re.compile(r"([(\[]*)(?:by|from|for|al)", re.I)
+_COMPANY = re.compile(r"(?:l\.?l\.?c\.?|group)([,;:)\]]*)", re.I)
+_GAP = "\0"
+
+
+def _says_supplier(text: str) -> bool:
+    low = text.lower()
+    return "jasani" in low or "giftsksa" in low
+
+
+def _gapped(word: str) -> str:
+    """One word, with a gap for each part of it that says the name."""
+    out = []
+    for part in _ENDS.split(word):
+        if not _says_supplier(part):
+            out.append(part)
+        elif _ADDRESS.search(part):
+            out.append(_GAP)
+        else:
+            out += [_GAP if _says_supplier(p) else p for p in _JOINTS.split(part)]
+    return re.sub(rf"\bal-{_GAP}", _GAP, "".join(out), flags=re.I)
 
 
 def without_supplier_name(text: str, prose: bool = False) -> str:
     """`text` with the supplier's name taken out, or exactly as it was.
 
-    A short value loses the word and whatever joined it to the rest. In prose
-    the whole sentence goes, because "Designed by in Dubai" reads as a fault
-    and a sentence less reads as an edit.
+    A short value loses the word and whatever joined it to the rest, and only
+    that: every other character of it is the product's. In prose the whole
+    sentence goes, because "Designed by in Dubai" reads as a fault and a
+    sentence less reads as an edit.
+
+    Word by word rather than one expression over the whole text: this also
+    runs on a shared catalogue while somebody waits for the page, and an
+    expression that can match a long run of anything has to try it from every
+    position.
     """
-    if not _SUPPLIER_NAME.search(text):
+    if not _says_supplier(text):
         return text
     if prose:
         lines = (" ".join(s for s in re.split(r"(?<=[.!?])\s+", line)
-                          if not _SUPPLIER_NAME.search(s))
+                          if not _says_supplier(s))
                  for line in text.split("\n"))
         return "\n".join(line for line in lines if line.strip())
-    text = re.sub(r"\(\s*\)|\[\s*\]", " ", _SUPPLIER_NAME.sub(" ", text))
-    text = re.sub(rf"\s*([{_JOINERS}])(?:\s*[{_JOINERS}])+\s*", r" \1 ", text)
-    return re.sub(r"\s+", " ", text).strip(f" {_JOINERS}")
+
+    words: list[str] = []
+    for word in text.replace(_GAP, " ").split():
+        if _says_supplier(word):
+            word = _gapped(word)
+            led_by = _LED_BY.fullmatch(words[-1]) if words and word.startswith(_GAP) else None
+            if led_by:
+                word = led_by[1] + word
+                words.pop()
+        elif words and words[-1].endswith(_GAP) and (company := _COMPANY.fullmatch(word)):
+            words[-1] += company[1]
+            continue
+        words.append(word)
+    first, *rest = re.sub(rf"[(\[]{_GAP}[)\]]", _GAP, " ".join(words)).split(_GAP)
+    done = tail = first
+    for part in rest:
+        lead = _LEAD.match(part)[0]
+        head, tail = done.rstrip(_EDGE), part[len(lead):]
+        trail = done[len(head):]
+        if not head:
+            done = tail
+        elif head[-1] in "([" or tail[:1] in (")", "]"):
+            done = head + tail
+        elif trail.strip() and (trail.endswith(" ") or not lead.startswith(" ")):
+            done = head + trail + tail
+        elif lead.strip() and (lead.endswith(" ") or not trail.endswith(" ")):
+            done = head + lead + tail
+        else:
+            done = f"{head} {tail}"
+    return done if tail else done.rstrip(_EDGE)
 
 
 def _unname(p: dict) -> dict:
@@ -905,12 +964,20 @@ def _unname(p: dict) -> dict:
             for entry in value:
                 if isinstance(entry, dict) and isinstance(entry.get("name"), str):
                     entry["name"] = without_supplier_name(entry["name"])
-            if any(isinstance(v, str) and _SUPPLIER_NAME.search(v) for v in value):
+            if any(isinstance(v, str) and _says_supplier(v) for v in value):
                 cleaned = (without_supplier_name(v) if isinstance(v, str) else v for v in value)
                 p[key] = [v for v in cleaned if v]
     if not p.get("name"):
         p["name"] = p.get("code") or ""
     return p
+
+
+#: Which rules a stored snapshot's text has already been through. Reading one
+#: happens on every page view and once per catalogue page, so the work is done
+#: on the way in; a snapshot from before, or from older rules, is cleaned as
+#: it is read until the next synchronisation replaces it. Raise it whenever
+#: `_unname` learns something new.
+_TEXT_RULES = 1
 
 
 def _read_cache(market: str) -> dict | None:
@@ -921,7 +988,7 @@ def _read_cache(market: str) -> dict | None:
         cached = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if isinstance(cached, dict):
+    if isinstance(cached, dict) and cached.get("textRules") != _TEXT_RULES:
         for p in cached.get("products") or []:
             _unname(p)
     return cached
@@ -981,7 +1048,8 @@ def hidden_items(market: str) -> list[dict]:
     rows = aa._connect().execute(
         "SELECT product_id, code, name, hidden_at, hidden_by FROM jasani_hidden "
         "WHERE market=? ORDER BY hidden_at DESC", (market,)).fetchall()
-    return [dict(r) for r in rows]
+    # the name was copied when the item was hidden, which may be long ago
+    return [{**dict(r), "name": without_supplier_name(r["name"]) or r["code"]} for r in rows]
 
 
 def hidden_ids(market: str) -> set[str]:
@@ -1062,10 +1130,14 @@ def _write_cache(market: str, products: list[dict], fetched_at: float, stock_at:
     # forward rather than resetting it, the way the entries themselves are kept
     stamp = previous.get("priceAt", 0) if price_at is None else price_at
     internal = _lift_internal(market, products)
+    # in place, like the lift above: the very first synchronisation answers a
+    # visitor with this list rather than with what is read back
+    for p in products:
+        _unname(p)
     try:
         f = _cache_file(market)
         f.write_text(json.dumps({"fetchedAt": int(fetched_at), "stockAt": int(stock_at),
-                                 "priceAt": int(stamp or 0),
+                                 "priceAt": int(stamp or 0), "textRules": _TEXT_RULES,
                                  "products": products, "internal": internal},
                                 ensure_ascii=False), encoding="utf-8")
     except (OSError, ValueError):

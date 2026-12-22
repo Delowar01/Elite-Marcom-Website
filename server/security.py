@@ -10,11 +10,25 @@ import hmac
 import secrets
 import threading
 import time
+from pathlib import Path
 
 import httpx
 from fastapi import HTTPException, Request
 
 from . import config
+
+
+def inside(base: Path, path: Path) -> bool:
+    """Is `path` still inside `base` once every link in it is followed?
+
+    Asked wherever a stored name becomes a file that is written, served or
+    copied: a link planted in a store must not lend it what it points at.
+    """
+    try:
+        return base.resolve() in path.resolve().parents
+    except (OSError, ValueError, RuntimeError):      # a loop, or a NUL byte
+        return False
+
 
 ALLOWED_FORMS = {
     "contact", "career",
