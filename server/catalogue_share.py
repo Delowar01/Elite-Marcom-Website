@@ -1242,8 +1242,8 @@ def checked_state(shares: list[dict] | None, assets: list[dict] | None, document
             row["snapshot"] = json.dumps(public, ensure_ascii=False)
             refused += 1
         if row["pdf_file"]:
-            if (row["pdf_file"] == _numbered_name(row) and row["pdf_file"] in documents
-                    and row["allow_pdf"] and row["snapshot"] and not row["revoked_at"]):
+            if (row["pdf_file"] == _numbered_name(row) and row["allow_pdf"] and row["snapshot"]
+                    and not row["revoked_at"] and row["pdf_file"] in documents):    # read last
                 owned[row["pdf_file"]] = pdf_name(row)
                 row["pdf_file"] = pdf_name(row)
             else:

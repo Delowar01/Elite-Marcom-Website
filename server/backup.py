@@ -79,6 +79,9 @@ MAX_MEMBERS = 50_000
 #: size and in how many values it holds. A shared catalogue of five hundred
 #: products is well under 2 MB and about 50,000 values.
 MAX_DATA_BYTES = 64 * MB
+#: what the documents in one backup may unpack to while they are read for
+#: prices: a hundred catalogues of 500 products, or thousands of usual ones
+MAX_DOCUMENT_TEXT = 256 * MB
 MAX_DATA_VALUES = 5_000_000
 #: and this is how much of it goes into one file before the next is started
 DATA_PART_BYTES = 24 * MB
@@ -574,24 +577,31 @@ def _starts(pieces: list) -> bytes:
     return next(_content_of(pieces), b"")
 
 
-def _documents(members: dict[str, list]) -> set[str]:
+class _Documents:
     """The shared catalogues' documents that are here, whole, and what we
     would have made: a client opens one straight from the link, so it is held
-    to the same last check as a new one."""
-    from . import catalogue
+    to the same last check as a new one.
 
-    def ours(pieces: list) -> bool:
-        if not _starts(pieces).startswith(b"%PDF-"):
+    One is read when its share asks for it, so a file no share owns costs
+    nothing, and all of them share one allowance.
+    """
+
+    def __init__(self, members: dict[str, list]):
+        self.members, self.room = members, MAX_DOCUMENT_TEXT
+
+    def __contains__(self, name: str) -> bool:
+        from . import catalogue
+
+        pieces = self.members.get("catalogue-shares/" + name)
+        if not pieces or not _starts(pieces).startswith(b"%PDF-"):
             return False
+        mine = min(self.room, catalogue.MAX_TEXT_BYTES)
+        self.room -= mine
         try:
-            catalogue.assert_price_free(b"".join(_content_of(pieces)))
+            self.room += catalogue.assert_price_free(b"".join(_content_of(pieces)), mine)
         except catalogue.CatalogueError:
             return False
         return True
-
-    prefix = "catalogue-shares/"
-    return {name[len(prefix):] for name, pieces in members.items()
-            if name.startswith(prefix) and ours(pieces)}
 
 
 def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str]
@@ -816,7 +826,7 @@ class _Plan:
         try:
             self.statements, self.inventory, rows = _plan_rows(data, by)
             self.shares, self.assets, owned, unsafe = share_mod.checked_state(
-                data.get("catalogueShares"), data.get("catalogueAssets"), _documents(members))
+                data.get("catalogueShares"), data.get("catalogueAssets"), _Documents(members))
         except (KeyError, TypeError, ValueError, OverflowError):
             raise BackupError(_NOT_OURS)
         now = time.time()

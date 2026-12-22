@@ -326,6 +326,7 @@ def get_values(page: str, lang: str = "en") -> dict[str, str]:
 
 # --- limited rich text (bold/italic/links/lists/line breaks) ---
 
+MAX_STORED_TEXT = 4000
 _RICH_TAGS = {"strong", "em", "b", "i", "u", "br", "ul", "ol", "li", "a"}
 _RICH_HREF = re.compile(r"^(https://|http://|mailto:|tel:|/|#)[^\s\"'<>]*$")
 
@@ -382,19 +383,25 @@ def sanitize_rich(text: str) -> str:
 
 
 def fit_rich(text: str, most: int) -> str:
-    """`sanitize_rich`, and no longer than this. It is cut before a tag or a
-    character code and never inside one, and doing it again changes nothing."""
-    for _ in range(2):                        # a cut can leave room for a tag to be closed
-        text = sanitize_rich(text)
-        if len(text) > most:
-            text = re.sub(r"(<[^>]*|&[^;]*)\Z", "", text[:most])
+    """`sanitize_rich`, and no longer than this. It is not cut inside a tag or
+    a character code, and what was open there is closed: a link left open
+    makes a link of everything that follows it on the page. Doing it again
+    changes nothing."""
+    whole = text = sanitize_rich(text)
+    room = most
+    while len(text) > most:
+        room -= max(1, (len(text) - most) // 2) if text is not whole else 0
+        text = sanitize_rich(re.sub(r"(<[^>]*|&[^;]*)\Z", "", whole[:max(0, room)]))
     return text
 
 
 def clean_stored(key: str, value: str) -> str:
-    """The whitelist a field's text goes through before it is stored, whether
-    it was typed or came back in a backup. Running it twice changes nothing."""
-    return sanitize_rich(value) if "<" in value and not key.startswith("seo.") else value
+    """What a field's text goes through before it is stored, whether it was
+    typed or came back in a backup: the whitelist, and the longest a text may
+    be. Running it twice changes nothing."""
+    if "<" in value and not key.startswith("seo."):
+        return fit_rich(value, MAX_STORED_TEXT)
+    return value[:MAX_STORED_TEXT]
 
 
 _RICH_MARKER = re.compile(r"<(strong|em|b|i|u|br|ul|ol|li|a)\b", re.IGNORECASE)
@@ -413,7 +420,7 @@ def set_values(page: str, values: dict, lang: str, by: str) -> list[str]:
         for key, value in values.items():
             if key not in allowed:
                 raise ValueError(f"unknown field: {key[:60]}")
-            value = clean_stored(key, str(value or "").strip()[:2000])[:4000]
+            value = clean_stored(key, str(value or "").strip()[:2000])
             if value:
                 conn.execute(
                     "INSERT INTO content (page, key, lang, value, updated_at, updated_by) "
@@ -445,7 +452,7 @@ def restored_text(row: dict) -> tuple | None:
     page, key, lang, value = (row[k] for k in ("page", "key", "lang", "value"))
     if not all(isinstance(v, str) for v in (page, key, lang, value)):
         raise TypeError("content")
-    if (lang not in LANGS or len(value) > 4000 or not stored_page_ok(page)
+    if (lang not in LANGS or len(value) > MAX_STORED_TEXT or not stored_page_ok(page)
             or not _STORED_KEY_RE.fullmatch(key)):
         return None
     return page, key, lang, clean_stored(key, value)

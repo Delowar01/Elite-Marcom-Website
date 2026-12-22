@@ -819,10 +819,11 @@ documentation). Non-negotiable rules from it:
     that can arrive in an uploaded backup. In a backup a document is always
     `share-<id>.pdf`, which every version of the panel can read. A restored
     document goes through `assert_price_free` like a new one, which refuses
-    one it cannot read to the end and stops at `MAX_TEXT_BYTES` (16 MB; the
-    longest catalogue of 500 comes to 4). It reads a file somebody uploaded,
-    so keep it to one pass: no pattern with a `.*?` or a repeated group over
-    a whole stream.
+    one it cannot read to the end and stops at `MAX_TEXT_BYTES` (16 MB; a
+    catalogue of 500 with every field full comes to 6). It reads a file
+    somebody uploaded, so keep it to one pass: no pattern with a `.*?` or a
+    repeated group over a whole stream. Only a document its own share asks
+    for is read, and all of a backup's share `MAX_DOCUMENT_TEXT`.
   - **What a visitor may read is a list, not whatever is stored.** The public
     routes send `SNAPSHOT_FIELDS`, `PRODUCT_FIELDS` and `SPEC_LABELS` and
     nothing else, and the price check reads the record again on the way out. A
@@ -1273,7 +1274,8 @@ documentation). Non-negotiable rules from it:
     `mailer.clean_setting`, `admin_api.clean_setting`,
     `jasani.restored_hidden`), and it has to accept everything that function
     ever stored: a limit measured on typed text is not the limit of the stored
-    one, and a cut can leave a space. `tests/test_backup_keeps_everything.py`
+    one, and a cut can leave a space or half a tag (`content.fit_rich` cuts
+    marked-up text and closes what was open). `tests/test_backup_keeps_everything.py`
     saves every kind of thing at its longest and brings it back; add a new one
     there. Read a member through
     `_unpacked`, never `z.read`, which unpacks before it looks at the size. A

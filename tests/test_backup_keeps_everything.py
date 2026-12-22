@@ -234,9 +234,54 @@ def test_a_text_cut_at_its_limit_is_not_cut_inside_a_tag(tail):
     for short in range(1, len(tail) + 3):
         text = "a" * (design.MAX_TEXT - short) + tail
         kept = content.fit_rich(text, design.MAX_TEXT)
-        assert len(kept) <= design.MAX_TEXT and kept.startswith("a" * (design.MAX_TEXT - short))
-        assert content.fit_rich(kept, design.MAX_TEXT) == kept
-        assert "<" not in kept[kept.rfind(">") + 1:] and "&" not in kept[kept.rfind(";") + 1:]
+        assert design.MAX_TEXT - 40 < len(kept) <= design.MAX_TEXT and set(kept[:3950]) == {"a"}
+        assert whole(kept) and content.fit_rich(kept, design.MAX_TEXT) == kept
+        assert words(text).startswith(words(kept))
+
+
+def words(text: str) -> str:
+    import html
+    import re
+
+    return html.unescape(re.sub(r"<[^>]*>", "", text))
+
+
+def whole(text: str) -> bool:
+    """Every tag that is opened is closed, and there is no half of one."""
+    import re
+
+    opened = []
+    for close, tag in re.findall(r"<(/?)(\w+)[^>]*>", text):
+        if close and (not opened or opened.pop() != tag):
+            return False
+        if not close and tag != "br":
+            opened.append(tag)
+    rest = re.sub(r"<[^<>]*>|&#?\w+;", "", text)
+    return not opened and "<" not in rest and "&" not in rest
+
+
+@pytest.mark.parametrize("text", [
+    "a" * 3000 + '<a href="/contact">' + "b" * 2000 + "</a> after",
+    "<ul>" + "<li><strong>" * 400, "<b>" * 4000, "<b>" + "&" * 1990, "<u>" + "a<em>b</em>" * 900,
+])
+def test_a_long_text_does_not_leave_a_tag_open(text):
+    """An open link made a link of everything after it, to the next section."""
+    kept = content.fit_rich(text, 4000)
+    assert whole(kept) and len(kept) <= 4000 and words(text).startswith(words(kept))
+    assert content.fit_rich(kept, 4000) == kept
+
+
+def test_every_text_the_panel_cuts_is_cut_like_that(stores):
+    link = "a" * 3000 + '<a href="/contact">' + "b" * 2000 + "</a>"
+    doc = design.validate_doc({"elements": {"main>p:nth-of-type(1)": {"text": link}}})
+    assert whole(doc["elements"]["main>p:nth-of-type(1)"]["text"])
+    key = next(k for k in content._valid_keys("index") if not k.startswith("seo."))
+    content.set_values("index", {key: "<b>" + "&" * 1990}, "en", "test")
+    saved = [r["value"] for r in content._all_content_rows() if r["key"] == key]
+    assert len(saved) == 1 and whole(saved[0])
+    blob, _ = backup.create()
+    assert backup.restore(blob, "test")["refused"] == 0
+    assert [r["value"] for r in content._all_content_rows() if r["key"] == key] == saved
 
 
 @pytest.mark.parametrize("unit, end", [("<p> ", ""), ("<p>&nbsp;", ""), ("<li>", "</em>"), ("<script>", "")])
@@ -246,3 +291,8 @@ def test_a_text_made_to_waste_time_does_not(unit, end):
     jobs.sanitize_body(text)
     content.sanitize_rich(text)
     assert time.monotonic() - began < 3
+
+
+@pytest.mark.parametrize("clean", [content.sanitize_rich, jobs.sanitize_body])
+def test_a_tag_that_is_closed_twice_is_closed_once(clean):
+    assert clean("<ul><li>a</li></li>b</ul>") == "<ul><li>a</li>b</ul>"

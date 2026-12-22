@@ -245,17 +245,65 @@ def test_a_document_made_to_waste_time_does_not(stores, body):
     assert time.monotonic() - began < 6
 
 
-def test_a_string_that_is_never_closed_does_not_fill_the_memory():
+def page(text: bytes) -> bytes:
+    return b"%PDF-1.4 1 0 obj << >>stream\n" + text + b"\nendstream"
+
+
+@pytest.mark.parametrize("inside", [b"x" * 2_000_000, b"\\(" * 500_000, b"\\(" * 500_000 + b")"],
+                         ids=["never closed", "brackets never closed", "a string of brackets"])
+def test_a_long_string_does_not_fill_the_memory(inside):
     import tracemalloc
 
-    body = b"BT (" + b"x" * 8_000_000 + b" ET"
-    whole = b"%PDF-1.4 1 0 obj << >>stream\n" + body + b"\nendstream"
+    body = b"BT (" + inside + b" ET"
     tracemalloc.start()
     try:
-        cat.extract_text(whole)
+        cat.extract_text(page(body))
         assert tracemalloc.get_traced_memory()[1] < 8 * len(body)
     finally:
         tracemalloc.stop()
+
+
+@pytest.mark.parametrize("pack", [zlib.compress, bytes], ids=["compressed", "as it is"])
+def test_a_document_is_read_up_to_a_limit_and_refused_beyond_it(monkeypatch, pack):
+    monkeypatch.setattr(cat, "MAX_TEXT_BYTES", 5_000)
+    cat.assert_price_free(page(pack(b"BT (Bottle) Tj ET " * 200)))
+    with pytest.raises(cat.CatalogueError, match="too large"):
+        cat.assert_price_free(page(pack(b"BT (Bottle) Tj ET " * 300)))
+
+
+def test_the_limit_is_well_above_the_longest_catalogue_and_not_far_above():
+    """A catalogue of 500 with every field full comes to 6 MB."""
+    assert 12 * 1024 * 1024 <= cat.MAX_TEXT_BYTES <= 32 * 1024 * 1024
+
+
+def test_all_documents_of_a_backup_share_one_allowance(stores, monkeypatch):
+    """Each has its own limit as well; a thousand small files that each
+    unpack to that would hold every save up for as long."""
+    from server import backup as b
+
+    rows = [share_row(id=n, token_hash=cs.hash_token(str(n) * 22), pdf_file=f"share-{n}.pdf")
+            for n in range(1, 6)]
+    documents = [(f"catalogue-shares/share-{n}.pdf", page(zlib.compress(b"BT (Bottle) Tj ET " * 1000)))
+                 for n in range(1, 6)]
+    assert b.restore(archive(documents, catalogueShares=rows), "test")["refused"] == 0
+    monkeypatch.setattr(b, "MAX_DOCUMENT_TEXT", 60_000)              # three of them
+    info = b.restore(archive(documents, catalogueShares=rows), "test")
+    assert info["refused"] == 4 and len(documents_with_a_link()) == 3 and len(cs.listing()) == 5
+
+
+def documents_with_a_link() -> list:
+    return [s for s in cs.listing() if s["pdfBytes"]]
+
+
+def test_a_document_no_share_asks_for_is_not_even_read(stores, monkeypatch):
+    read = []
+    real = cat.assert_price_free
+    monkeypatch.setattr(cat, "assert_price_free", lambda pdf, *a: read.append(pdf) or real(pdf, *a))
+    info = backup.restore(archive(
+        [("catalogue-shares/share-7.pdf", MINE), ("catalogue-shares/share-9.pdf", THEIRS)],
+        catalogueShares=[share_row(), second(allow_pdf=0)]), "test")
+    assert read == [MINE] and documents() == {SEVEN: MINE}
+    assert info["refused"] >= 1
 
 
 @pytest.mark.parametrize("body", [

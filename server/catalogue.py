@@ -1951,9 +1951,9 @@ PRICE_WORDS = ("sar", "aed", "usd", "list price", "retail price", "unit price",
                "price:", "price :")
 
 
-def assert_price_free(pdf: bytes) -> None:
+def assert_price_free(pdf: bytes, room: int | None = None) -> int:
     """Second line of defence: raise if a currency or a price label reached
-    the finished document.
+    the finished document. Returns what is left of `room`.
 
     reportlab writes page text as a compressed stream, so this reads the drawn
     strings back out rather than scanning raw bytes — a raw scan would pass
@@ -1963,12 +1963,15 @@ def assert_price_free(pdf: bytes) -> None:
     the document price-free; a numeric coincidence is not evidence of a leak
     and rejecting one would only break honest catalogues.
     """
-    text = extract_text(pdf).lower()
+    text, left = _drawn_text(pdf, MAX_TEXT_BYTES if room is None else room)
+    text = text.lower()
     for word in PRICE_WORDS:
         pattern = rf"\b{re.escape(word)}" if word.endswith((":", " :")) else \
             rf"\b{re.escape(word)}\b"
-        if re.search(pattern, text):
+        # looked for as it stands first: that is quick, and there is none
+        if word in text and re.search(pattern, text):
             raise CatalogueError(f"a price indicator reached the catalogue: {word!r}")
+    return left
 
 
 def _between(data: bytes, opening, closing):
@@ -2020,6 +2023,8 @@ def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
     """
     import base64
 
+    if len(chunk) > 2 * room:                 # nothing packs to twice its size
+        raise CatalogueError("the document is too large to check")
     body = chunk.strip()
     if body.startswith(b"Gb") or body.endswith(b"~>"):
         try:
@@ -2035,6 +2040,8 @@ def _decode_stream(chunk: bytes, room: int = MAX_TEXT_BYTES) -> bytes:
             continue
     if _is_flate(body) or _is_flate(chunk):
         raise CatalogueError("part of the document cannot be read")
+    if len(body) > room:
+        raise CatalogueError("the document is too large to check")
     return body
 
 
@@ -2066,6 +2073,10 @@ def _strings(block: bytes):
 
 
 def extract_text(pdf: bytes) -> str:
+    return _drawn_text(pdf, MAX_TEXT_BYTES)[0]
+
+
+def _drawn_text(pdf: bytes, room: int) -> tuple[str, int]:
     """The text actually drawn on the pages — and **only** that.
 
     This is what `assert_price_free` reads, so what it counts as text decides
@@ -2092,9 +2103,6 @@ def extract_text(pdf: bytes) -> str:
     very failure this function was rewritten to stop.
     """
     out: list[str] = []
-    #: a small file has little to say; many of them together would otherwise
-    #: each come with the whole allowance
-    room = min(MAX_TEXT_BYTES, 1_000_000 + 20 * len(pdf))
     for start, data in _between(pdf, *_STREAM):
         head = pdf[max(0, start - 2500):start]
         if not head.rstrip().endswith(b">>"):
@@ -2108,6 +2116,6 @@ def extract_text(pdf: bytes) -> str:
         room -= len(chunk)
         for _, block in _between(chunk, *_TEXT_BLOCK):
             for piece in _strings(block):
-                body = re.sub(rb"\\([()\\])", rb"\1", piece)
+                body = piece.replace(b"\\(", b"(").replace(b"\\)", b")").replace(b"\\\\", b"\\")
                 out.append(body.decode("latin-1", errors="replace"))
-    return " ".join(out)
+    return " ".join(out), room
