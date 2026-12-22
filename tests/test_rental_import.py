@@ -905,23 +905,45 @@ def test_the_name_of_a_column_is_not_repeated_at_any_length():
 
 def test_nor_can_what_is_read_fill_the_disk(tmp_path):
     code = """if True:
-        import sys
+        import os
         from server import rental_import as ri
         ri.MAX_SHEET_BYTES = 100_000
         ri._workbook_rows = lambda data: [{"_row": 1, "a": "x" * 1000}] * 10_000
-        sys.exit(ri._reader())
+        os._exit(ri._reader())
     """
     with open(tmp_path / "out", "wb") as out:
         done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=out,
                               stderr=subprocess.DEVNULL, timeout=40)
-    assert done.returncode and 0 < (tmp_path / "out").stat().st_size <= 1_300_000
+    with open("/dev/full", "wb") as out:             # and that is not the workbook's fault
+        assert subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=out,
+                              stderr=subprocess.DEVNULL, timeout=40).returncode not in (0, ri._REFUSED, ri._TOO_MUCH)
+    assert done.returncode == ri._TOO_MUCH and 0 < (tmp_path / "out").stat().st_size <= 1_300_000
 
 
 def test_a_workbook_that_cannot_be_read_at_all_says_so(monkeypatch):
     with pytest.raises(ri.ImportError_, match="could not be opened as an Excel workbook"):
         ri.parse_sheet(a_workbook(more={"xl/workbook.xml": b"<a"}), "a.xlsx")
-    monkeypatch.setattr(sys, "executable", "/nowhere/python")
-    with pytest.raises(ri.ImportError_, match="save it as CSV"):
+    assert ri.parse_sheet(a_workbook(b"<row><c t='str'><v>id</v></c></row>"), "a.xlsx") == []
+
+
+def test_a_reading_that_is_stopped_from_outside_is_too_much(monkeypatch, tmp_path):
+    """As by the limit of its processor time, or by a system that needs the memory."""
+    (tmp_path / "python").write_text("#!/bin/sh\nkill -9 $$\n")
+    (tmp_path / "python").chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    with pytest.raises(ri.ImportError_, match="holds too much"):
+        ri.parse_sheet(a_workbook(), "a.xlsx")
+
+
+@pytest.mark.parametrize("why", ["no python", "fails to start", "no room"])
+def test_it_is_not_the_workbook_s_fault_when_it_cannot_be_read_here(monkeypatch, tmp_path, why):
+    if why == "no python":
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    elif why == "fails to start":
+        monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    else:
+        monkeypatch.setattr(ri.tempfile, "TemporaryFile", lambda: open(tmp_path / "no" / "room", "wb"))
+    with pytest.raises(ri.ImportError_, match="cannot be read just now"):
         ri.parse_sheet(a_workbook(), "a.xlsx")
 
 
@@ -1018,6 +1040,7 @@ def test_nor_does_it_take_the_result_of_the_last_import_away():
     assert run_import(token)["counts"] == {"created": 1, "updated": 0, "skipped": 0, "failed": 1}
     assert not ri.get_job(token, OWNER)["results"], "they are written, and need not wait"
     validate(sheet_csv([base_row(id="rent-now")]))
+    [ri.stage([], "a.csv", {}, f"person{n}@example.com") for n in range(ri.MAX_STAGED)]
     res = client.get("/api/admin/rentals/import/errors", params={"token": token})
     assert res.status_code == 200 and "not an id" in res.text.lower()
 
@@ -1041,6 +1064,8 @@ def test_an_import_that_stops_half_way_says_what_it_did_not_write(monkeypatch, w
     ri.start(job)
     if why == "disk":
         monkeypatch.setattr(content, "_write_rentals", full)
+        clean = content._clean_rental             # and one of those would have failed by itself
+        monkeypatch.setattr(content, "_clean_rental", lambda p: 1 / 0 if p["id"] == "rent-disk-25" else clean(p))
         written, said = 25, "import stopped"
         ri.run_job(job)
     else:
@@ -1051,7 +1076,7 @@ def test_an_import_that_stops_half_way_says_what_it_did_not_write(monkeypatch, w
     assert job["counts"] == {"created": written, "updated": 0, "skipped": 0, "failed": 60 - written}
     assert job["state"] == "done" and job["total"] == 60
     assert [f["row"] for f in job["failures"]] == list(range(2 + written, 62))
-    assert all(said in f["message"] and f["id"] for f in job["failures"])
+    assert all(said in f["message"] and f["id"] for f in job["failures"] if f["id"] != "rent-disk-25")
     assert ri.history(1)[0]["failed"] == 60 - written
     assert sum(name.startswith(f"rent-{why}-") for name in rentals()) == written
 
@@ -1328,10 +1353,10 @@ def a_photo(w, h, quality=88) -> bytes:
 
 
 @pytest.mark.parametrize("w, h, kind, how", [
-    (8000, 7600, "PNG", {}), (6000, 4300, "JPEG", {"progressive": True}), (8000, 7600, "JPEG", {}),
+    (5100, 5000, "PNG", {}), (6000, 4300, "JPEG", {"progressive": True}), (8000, 7600, "JPEG", {}),
     (4000, 3300, "WEBP", {})])
 def test_a_picture_that_is_too_large_is_refused_before_it_is_decoded(monkeypatch, w, h, kind, how):
-    """A few hundred KB can be 700 MB of nothing. What is too large depends on
+    """A few hundred KB can be 500 MB of nothing. What is too large depends on
     the kind: only an ordinary JPEG can be decoded at half its size."""
     buf = io.BytesIO()
     Image.new("L", (w, h)).save(buf, kind, **how)
@@ -1363,6 +1388,12 @@ def test_a_photograph_from_a_phone_does_not_take_the_server(tmp_path, size, most
                           env={**os.environ, "EM_RUNTIME_DIR": str(tmp_path / "rt")})
     assert int(done.stdout) < most, done.stderr
     assert Image.open(tmp_path / "a.webp").size == stored
+
+
+def test_a_large_photograph_for_the_site_keeps_the_size_the_site_has(monkeypatch, tmp_path):
+    monkeypatch.setattr(media, "OVERRIDES_DIR", tmp_path)
+    media.replace_site_asset("assets/about/creative-collage.webp", a_photo(8000, 3500), "a@example.com")
+    assert Image.open(tmp_path / "assets/about/creative-collage.webp").size == (4096, 1792)
 
 
 def test_and_an_ordinary_one_is_stored_exactly_as_before():
@@ -1407,9 +1438,17 @@ def test_a_jpeg_that_has_to_be_kept_whole_may_not_be_that_large(monkeypatch):
 def test_a_jpeg_of_a_thousand_passes_is_not_decoded(monkeypatch):
     """136 KB took 16 seconds, and 15 MB may be uploaded."""
     assert media._open_image(a_jpeg_in_passes((640, 480), "RGB", 5)).size == (640, 480)
+    # what a phone puts behind the picture is a film, and in the picture a small one of it
+    small, film = a_jpeg_in_passes((160, 120), "RGB"), b"\0\0\0\x18ftypmp42" + b"\xff\xda\x00\x01" * 500
+    photo = io.BytesIO()
+    Image.new("RGB", (640, 480)).save(photo, "JPEG", exif=b"Exif\0\0" + small + film)
+    assert media._open_image(photo.getvalue() + film).size == (640, 480)
     monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
-    with pytest.raises(media.MediaError, match="ordinary JPEG"):
-        media._open_image(a_jpeg_in_passes((640, 480), "RGB", 1000))
+    many = a_jpeg_in_passes((640, 480), "RGB", 1000)
+    at = many.index(b"\xff\xda", many.index(b"\xff\xda") + 2)
+    for data in (many, many[:at] + b"\xff\xfe\x00\x04\xff\xd9" + many[at:]):      # an end that is none
+        with pytest.raises(media.MediaError, match="ordinary JPEG"):
+            media._open_image(data)
 
 
 def test_a_photograph_with_a_second_one_inside_is_an_ordinary_jpeg():

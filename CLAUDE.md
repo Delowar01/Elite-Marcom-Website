@@ -1155,11 +1155,13 @@ documentation). Non-negotiable rules from it:
   startup worker drains it with backoff — never a post-response thread.
 - **A picture's size is read before it is decoded** (`media._open_image`):
   a photograph of 48 megapixels took 370 MB of the 512 there are. The limit
-  depends on the kind (`MOST_PIXELS`), an ordinary JPEG above it is decoded at
-  half its size or less, and `_encode` makes no copy. Ordinary is what libjpeg
-  can decode in one pass (`_in_one_pass`): of any other it keeps the whole
-  picture, whatever size it is asked for. Pillow calls many phones'
-  JPEGs `MPO`, so ask `_sniff` what a file is and not `im.format`.
+  depends on the kind (`MOST_PIXELS`), an ordinary JPEG above it is decoded no
+  larger than it has to be, and `_encode` makes no copy. Ordinary is what
+  libjpeg can decode in one pass (`_in_one_pass`): of any other it keeps the
+  whole picture, whatever size it is asked for. `MOST_PASSES` counts up to the
+  end of the picture only, because a phone may put a film behind it. Pillow
+  calls many phones' JPEGs `MPO`, so ask `_sniff` what a file is and not
+  `im.format`.
 - **A picture in the Media library knows where it hangs.**
   `media.library_usage()` finds a file by looking for its own `/media/<name>`
   address inside the stores that can hold one — `collection_items`, `designs`,
@@ -1258,7 +1260,9 @@ documentation). Non-negotiable rules from it:
   Rules for what a workbook may hold were got round every time, so openpyxl
   never runs in the website: a process of its own reads the workbook (`_reader`,
   `python -m server.rental_import`) with `SHEET_MAX_MEMORY` and `SHEET_MAX_S`,
-  and whatever goes wrong ends with it. Windows has only the second limit. A
+  and whatever goes wrong ends with it. Only `_TOO_MUCH`, a signal and the
+  timeout are the workbook's fault; for anything else the panel says that
+  workbooks cannot be read just now. Windows has only the second limit. A
   sheet is read `MAX_COLUMNS` wide whatever it says of itself, and a CSV as a
   stream. An import that stops half way counts the rows it
   did not write as failed and says why. Items are matched on

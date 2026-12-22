@@ -12,6 +12,7 @@ import io
 import json
 import re
 import time
+from itertools import islice
 from pathlib import Path
 
 from . import config
@@ -56,24 +57,30 @@ MOST_PIXELS_JPEG = 60_000_000
 MOST_PASSES = 100            # of a JPEG; every one goes over the whole picture, and ten is usual
 
 
+# with a length after it, all but the first: not what stands for a byte 255 in the
+# picture, and not the marks inside a pass
+_MARKER = re.compile(rb"\xff([\x01-\xcf\xd8-\xfe])")
+
+
+def _passes(data: bytes):
+    """How many colours each pass of a JPEG has in it, up to the end of the
+    picture. A phone may put a film behind that, and a small picture in front."""
+    at = 2
+    while found := _MARKER.search(data, at):
+        marker, at = found[1], found.end()
+        if marker == b"\xd9":
+            return
+        if marker == b"\xda":
+            yield int.from_bytes(data[at + 2:at + 3], "big")
+        if marker != b"\x01":
+            at += int.from_bytes(data[at:at + 2], "big")
+
+
 def _in_one_pass(im, data: bytes) -> bool:
     """Whether a JPEG can be decoded a line at a time. libjpeg's own rule: it is
     not progressive, and its first pass has every colour in it. Of any other it
     keeps the whole picture, however small it is asked to make it."""
-    at = 2
-    try:
-        while True:
-            at = data.index(b"\xff", at)          # as libjpeg looks for the next marker
-            while data[at] == 0xFF:
-                at += 1
-            marker = data[at]
-            at += 1
-            if marker == 0xDA:
-                return not im.info.get("progressive") and data[at + 2] == im.layers
-            if marker > 0x01 and not 0xD0 <= marker <= 0xD7:
-                at += int.from_bytes(data[at:at + 2], "big")
-    except (IndexError, ValueError):
-        return False
+    return not im.info.get("progressive") and next(_passes(data), 0) == im.layers
 
 
 def _open_image(data: bytes, max_dim: int = LIBRARY_MAX_DIM):
@@ -95,7 +102,7 @@ def _open_image(data: bytes, max_dim: int = LIBRARY_MAX_DIM):
                                  "save it smaller, or as an ordinary JPEG of up to 60 megapixels.")
             smaller = max_dim / max(width, height)
             im.draft(None, (int(width * smaller), int(height * smaller)))
-        if kind == "jpeg" and data.count(b"\xff\xda") > MOST_PASSES:
+        if kind == "jpeg" and next(islice(_passes(data), MOST_PASSES, None), 0):
             raise MediaError("That picture is saved in an unusual way. Please save it again as "
                              "an ordinary JPEG.")
         im.load()

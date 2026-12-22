@@ -16,6 +16,7 @@ copy of the upload with them.
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import ipaddress
 import json
@@ -282,32 +283,34 @@ def _rows_from_xlsx(data: bytes) -> list[dict]:
     were got round again and again. This ends with the process, whatever it is."""
     too_much = ("That workbook holds too much. Please save only the sheet with the items, "
                 "or save it as CSV.")
-    with tempfile.TemporaryFile() as out:
-        try:
+    try:
+        with tempfile.TemporaryFile() as out:
             code = subprocess.run([sys.executable, "-W", "ignore", "-m", "server.rental_import"],
                                   input=data, stdout=out, cwd=config.BASE_DIR,
                                   timeout=SHEET_MAX_S).returncode
-        except subprocess.TimeoutExpired:
-            raise ImportError_(too_much) from None
-        except OSError:
-            raise ImportError_("Workbooks cannot be read just now. Please save it as CSV and "
-                               "upload that.") from None
-        out.seek(0)
-        if code == _REFUSED:
-            raise ImportError_(json.loads(out.read()))
-        if code:
-            raise ImportError_(too_much)
-        names = json.loads(next(out))
-        return [dict(zip(names, json.loads(line))) for line in out]
+            out.seek(0)
+            if code == 0:
+                names = json.loads(next(out))
+                return [dict(zip(names, json.loads(line))) for line in out]
+            if code == _REFUSED:
+                raise ImportError_(json.loads(out.read()))
+    except subprocess.TimeoutExpired:
+        code = _TOO_MUCH
+    except OSError:
+        code = 1
+    if code == _TOO_MUCH or code < 0:             # stopped by a signal, as by the limit of its time
+        raise ImportError_(too_much)
+    raise ImportError_("Workbooks cannot be read just now. Please save it as CSV and upload that.")
 
 
-_REFUSED = 3
+_REFUSED, _TOO_MUCH = 3, 4                        # anything else has nothing to do with the workbook
 
 
 def _reader() -> int:
     """What that process does: a workbook in; the names of the columns and then
-    each row out, a line of JSON each, or the sentence that says why not. Without its limits (on Windows, where
-    there is no `resource`) it is still a process that can be stopped."""
+    each row out, a line of JSON each, or the sentence that says why not.
+    Without its limits (on Windows, where there is no `resource`) it is still a
+    process that can be stopped."""
     try:
         import resource
 
@@ -321,13 +324,20 @@ def _reader() -> int:
     sys.modules["numpy"] = None       # openpyxl takes it if it is there, and it takes 30 MB
     try:
         rows = _workbook_rows(sys.stdin.buffer.read())
+        # once, and not with every row, which is as wide as the first: it was filled up
+        print(json.dumps(list(rows[0]) if rows else []))
+        for row in rows:
+            print(json.dumps(list(row.values())))
+        sys.stdout.flush()
     except ImportError_ as exc:
         print(json.dumps(str(exc)))
         return _REFUSED
-    # once, and not with every row, which is as wide as the first: it was filled up
-    print(json.dumps(list(rows[0]) if rows else []))
-    for row in rows:
-        print(json.dumps(list(row.values())))
+    except MemoryError:
+        return _TOO_MUCH
+    except OSError as exc:
+        if exc.errno != errno.EFBIG:              # that is our limit, and a full disk is not
+            raise
+        return _TOO_MUCH
     return 0
 
 
@@ -1000,7 +1010,7 @@ def _write_rows(job: dict, todo: list[dict]) -> None:
         with _write_lock:
             products, _ = content.rentals_load()
             index = {str(p.get("id") or ""): i for i, p in enumerate(products)}
-            applied = 0
+            applied, failures = 0, []
             for rec in batch:
                 try:
                     clean = content._clean_rental(rec["product"])
@@ -1014,11 +1024,12 @@ def _write_rows(job: dict, todo: list[dict]) -> None:
                     applied += 1
                 except Exception as exc:
                     rec["_done"] = "failed"
-                    job["failures"].append(
+                    failures.append(
                         {"row": rec["row"], "id": rec["id"], "name": rec["name"],
                          "field": "", "message": str(exc)[:300]})
             if applied:
                 content._write_rentals(products)
+        job["failures"] += failures               # if that was not written, all of them have failed
         for rec in batch:
             done = rec.pop("_done", "failed")
             if done == "created":
