@@ -866,3 +866,12 @@ def test_the_panel_has_no_ceiling_of_its_own():
     assert "terms.length >= 20" not in script
     assert "20 search terms" not in script
     assert "maxTerms" in script
+
+
+def test_the_shared_dialog_fields_close_every_box_they_open():
+    """One closing tag too many ended the dialog early, and its Generate and
+    Cancel buttons were drawn outside the white box."""
+    script = (pathlib.Path(__file__).parents[1] / "server/adminui/assets/app.js").read_text(
+        encoding="utf-8")
+    fields = script.split("function catCommonFields", 1)[1].split("\n  }\n", 1)[0]
+    assert fields.count("<div") == fields.count("</div")

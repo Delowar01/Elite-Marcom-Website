@@ -6480,7 +6480,7 @@
           (picked.length ? "" : " checked") + "> All filtered items: <b " +
           'id="cat-count">' + jzNum(filtered) + "</b></label></div>" +
         '<span class="admin-inline-note" id="cat-count-max" hidden>Maximum ' +
-          jzNum(500) + ' products.</span></div>' +
+          jzNum(500) + ' products.</span>' +
         '<p class="admin-inline-note" id="cat-summary"></p></div>' +
       '<div class="full"><label>Include for each product</label><div class="cat-opts">' +
         [["desc", "Item description", true], ["specs", "Specifications", true],
