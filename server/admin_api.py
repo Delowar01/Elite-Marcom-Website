@@ -2775,9 +2775,12 @@ async def admin_backup_restore(request: Request, file: UploadFile = File(...),
     try:
         info = backup.restore(blob, session["email"])
     except backup.BackupError as exc:
+        aa.audit(session, "backup.restore_refused", "operations",
+                 {"reason": str(exc)}, _ip_hash(request))
         raise HTTPException(status_code=400, detail=str(exc))
     aa.audit(session, "backup.restored", "operations",
-             {"counts": info["counts"], "files": info.get("restoredFiles", 0)}, _ip_hash(request))
+             {"counts": info["counts"], "files": info["restoredFiles"],
+              "refused": info["refused"]}, _ip_hash(request))
     return info
 
 

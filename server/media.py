@@ -295,11 +295,26 @@ def _safe_rel(rel_path: str) -> str:
     return rel
 
 
+def override_name_ok(rel: str) -> bool:
+    """Is this a name the override store has any business holding?
+
+    Overrides are served ahead of `public/`, so the store is artwork and
+    nothing else: a script or a page in it would be somebody else's code on
+    the live site. The panel only ever writes these; a restored backup is what
+    could bring something different.
+    """
+    if rel == IDENTITY_SLOTS["pdfLogo"]["path"]:
+        return True
+    return rel.startswith("assets/") and Path(rel).suffix.lower() in REPLACEABLE_EXTS
+
+
 def override_for(rel_path: str) -> Path | None:
     """Called by the static server for every request — must stay cheap."""
     try:
         rel = _safe_rel(rel_path)
     except MediaError:
+        return None
+    if not override_name_ok(rel):
         return None
     p = (OVERRIDES_DIR / rel)
     return p if p.is_file() else None

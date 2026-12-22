@@ -5484,7 +5484,11 @@
           fd.append("file", f);
           fd.append("confirm", document.getElementById("rs-confirm").value.trim());
           apiUpload("/api/admin/backup/restore", fd).then(function (r2) {
-            r2.ok ? (toast("Backup restored — review the pages, then publish."), views.operations()) : apiErr(r2);
+            if (!r2.ok) return apiErr(r2);
+            var refused = r2.data.refused || 0;
+            toast("Backup restored — review the pages, then publish." + (refused
+              ? " " + refused + (refused === 1 ? " entry was" : " entries were") + " refused as unsafe." : ""));
+            views.operations();
           });
         });
         document.getElementById("sched-form").addEventListener("submit", function (e) {

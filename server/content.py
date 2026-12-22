@@ -111,6 +111,14 @@ _SLUG_RESERVED = set(PAGES) | {
 }
 
 
+def page_slug_ok(slug: object) -> bool:
+    """A name a panel-made page may have. `fullmatch`, because `$` also
+    matches in front of a trailing newline."""
+    return (isinstance(slug, str) and bool(_PAGE_SLUG_RE.fullmatch(slug))
+            and slug not in _SLUG_RESERVED
+            and not (config.PUBLIC_DIR / f"{slug}.html").exists())
+
+
 def custom_pages() -> list[dict]:
     from . import adminauth as aa
 

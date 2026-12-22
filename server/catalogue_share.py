@@ -123,10 +123,22 @@ def asset_path(name: str):
     one.
     """
     stem = name[:-5] if name.endswith(".webp") else name
-    if not _HASH_RE.match(stem):
+    if not _HASH_RE.fullmatch(stem):
         return None
     path = assets_dir() / f"{stem}.webp"
     return path if path.exists() else None
+
+
+def pdf_path(row):
+    """A share's own document, or None if the row does not name one.
+
+    The name comes out of the database, and a row can arrive in a restored
+    backup, so it is held to the shape this module writes before it is ever
+    joined to a directory: this path is read back on a public address and
+    unlinked when a share is revoked.
+    """
+    name = str(row["pdf_file"] or "")
+    return pdf_dir() / name if pdf_name_ok(name) else None
 
 
 # ---------------- tokens ----------------
@@ -824,8 +836,8 @@ def revoke(share_id: int, by: str) -> dict | None:
                          "snapshot='', pdf_file='', pdf_bytes=0 WHERE id=?",
                          (int(time.time()), by[:200], share_id))
             conn.commit()
-            if row["pdf_file"]:
-                (pdf_dir() / row["pdf_file"]).unlink(missing_ok=True)
+            if (document := pdf_path(row)) is not None:
+                document.unlink(missing_ok=True)
     _HASHES.pop(share_id, None)
     _forget(share_id)
     return {"id": share_id, "title": row["title"], "products": row["products"]}
@@ -864,8 +876,8 @@ def cleanup(now: float | None = None, grace: float | None = None) -> dict:
                          "pdf_bytes=0 WHERE id=?", (row["id"],))
             _forget(int(row["id"]))
             _HASHES.pop(int(row["id"]), None)
-            if row["pdf_file"]:
-                (pdf_dir() / row["pdf_file"]).unlink(missing_ok=True)
+            if (document := pdf_path(row)) is not None:
+                document.unlink(missing_ok=True)
             expired += 1
         if expired:
             conn.commit()
@@ -1000,11 +1012,11 @@ def backup_state(budget: int = BACKUP_ASSET_BUDGET) -> dict:
         for digest in sorted(hashes_for(row)):
             if digest in assets:
                 continue                     # another share already paid for it
-            path = assets_dir() / f"{digest}.webp"
-            if path.exists():
+            path = asset_path(digest)
+            if path is not None:
                 wanted[digest] = _size(path)
-        pdf_path = (pdf_dir() / str(row["pdf_file"])) if row.get("pdf_file") else None
-        pdf_size = _size(pdf_path) if pdf_path and pdf_path.exists() else 0
+        document = pdf_path(row)
+        pdf_size = _size(document) if document and document.exists() else 0
         if spent + sum(wanted.values()) <= budget:
             assets.update(wanted)
             spent += sum(wanted.values())
@@ -1030,6 +1042,39 @@ def backup_state(budget: int = BACKUP_ASSET_BUDGET) -> dict:
             "live": sum(1 for r in rows if is_live(r, now))}
 
 
+def checked_state(shares: list[dict] | None, assets: list[dict] | None
+                  ) -> tuple[list[dict] | None, list[dict], int]:
+    """The rows of a backup that may go back, and how much was left out.
+
+    Raises `ValueError` or `TypeError` on a row that is not a share at all,
+    before anything has been written. A share naming a document it could not
+    have been given keeps its page and loses its Download button.
+    """
+    if shares is None:
+        return None, [], 0
+    kept, refused = [], 0
+    for r in shares:
+        if not r.get("token_hash"):
+            continue
+        row = dict(r)
+        for key in ("id", "products", "pdf_bytes", "created_at", "views"):
+            row[key] = int(row.get(key) or 0)
+        for key in ("token_hash", "title", "market", "options", "snapshot",
+                    "pdf_file", "created_by", "revoked_by"):
+            if not isinstance(row.get(key) or "", str):
+                raise ValueError(key)
+        if row.get("pdf_file") and not pdf_name_ok(row["pdf_file"]):
+            row["pdf_file"], row["pdf_bytes"] = "", 0
+            refused += 1
+        kept.append(row)
+    named = [a for a in assets or [] if a.get("url_key") and a.get("hash")]
+    sound = [a for a in named if _HASH_RE.fullmatch(str(a["hash"]))]
+    for a in sound:
+        for key in ("bytes", "fetched_at", "last_used_at"):
+            int(a.get(key) or 0)
+    return kept, sound, refused + len(named) - len(sound)
+
+
 def restore_state(shares: list[dict] | None, assets: list[dict] | None,
                   by: str) -> dict:
     """Put the share table back exactly as it was.
@@ -1048,48 +1093,49 @@ def restore_state(shares: list[dict] | None, assets: list[dict] | None,
 
     if shares is None:
         return {"shares": 0, "assets": 0, "skipped": True}
+    shares, assets, _ = checked_state(shares, assets)
     now = int(time.time())
     with aa._lock:
         conn = aa._connect()
-        conn.execute("DELETE FROM catalogue_shares")
-        for r in shares:
-            if not r.get("token_hash"):
-                continue
-            conn.execute(
-                "INSERT OR REPLACE INTO catalogue_shares (id, token_hash, title, "
-                "market, products, options, snapshot, stock_at, allow_pdf, "
-                "pdf_file, pdf_bytes, created_at, created_by, expires_at, "
-                "revoked_at, revoked_by, views, last_viewed_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (r.get("id"), r["token_hash"], r.get("title", ""), r.get("market", ""),
-                 int(r.get("products") or 0), r.get("options") or "{}",
-                 r.get("snapshot") or "", r.get("stock_at"),
-                 1 if r.get("allow_pdf") else 0, r.get("pdf_file") or "",
-                 int(r.get("pdf_bytes") or 0), int(r.get("created_at") or now),
-                 r.get("created_by") or "", r.get("expires_at"), r.get("revoked_at"),
-                 r.get("revoked_by") or "", int(r.get("views") or 0),
-                 r.get("last_viewed_at")))
-        conn.execute("DELETE FROM catalogue_assets")
-        for a in assets or []:
-            if not a.get("url_key") or not a.get("hash"):
-                continue
-            conn.execute(
-                "INSERT OR REPLACE INTO catalogue_assets (url_key, hash, bytes, "
-                "fetched_at, last_used_at) VALUES (?,?,?,?,?)",
-                (a["url_key"], a["hash"], int(a.get("bytes") or 0),
-                 int(a.get("fetched_at") or 0), int(a.get("last_used_at") or now)))
-        conn.commit()
+        try:
+            conn.execute("DELETE FROM catalogue_shares")
+            for r in shares:
+                conn.execute(
+                    "INSERT OR REPLACE INTO catalogue_shares (id, token_hash, title, "
+                    "market, products, options, snapshot, stock_at, allow_pdf, "
+                    "pdf_file, pdf_bytes, created_at, created_by, expires_at, "
+                    "revoked_at, revoked_by, views, last_viewed_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (r.get("id"), r["token_hash"], r.get("title", ""), r.get("market", ""),
+                     int(r.get("products") or 0), r.get("options") or "{}",
+                     r.get("snapshot") or "", r.get("stock_at"),
+                     1 if r.get("allow_pdf") else 0, r.get("pdf_file") or "",
+                     int(r.get("pdf_bytes") or 0), int(r.get("created_at") or now),
+                     r.get("created_by") or "", r.get("expires_at"), r.get("revoked_at"),
+                     r.get("revoked_by") or "", int(r.get("views") or 0),
+                     r.get("last_viewed_at")))
+            conn.execute("DELETE FROM catalogue_assets")
+            for a in assets:
+                conn.execute(
+                    "INSERT OR REPLACE INTO catalogue_assets (url_key, hash, bytes, "
+                    "fetched_at, last_used_at) VALUES (?,?,?,?,?)",
+                    (a["url_key"], a["hash"], int(a.get("bytes") or 0),
+                     int(a.get("fetched_at") or 0), int(a.get("last_used_at") or now)))
+            conn.commit()
+        except BaseException:
+            conn.rollback()                  # never half a table of links
+            raise
     _SNAPSHOTS.clear()
     _HASHES.clear()
-    return {"shares": len(shares), "assets": len(assets or []), "skipped": False}
+    return {"shares": len(shares), "assets": len(assets), "skipped": False}
 
 
 def asset_name_ok(name: str) -> bool:
-    return bool(_HASH_RE.match(name[:-5])) if name.endswith(".webp") else False
+    return bool(_HASH_RE.fullmatch(name[:-5])) if name.endswith(".webp") else False
 
 
 def pdf_name_ok(name: str) -> bool:
-    return bool(_PDF_NAME.match(name))
+    return bool(_PDF_NAME.fullmatch(name))
 
 
 def store_status() -> dict:

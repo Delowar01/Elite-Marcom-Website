@@ -38,12 +38,15 @@ app.add_middleware(
 )
 
 MAX_BODY_BYTES = 8 * 1024 * 1024  # generous cap; CV endpoint enforces 5 MB on the file itself
+# The admin paths allowed past the general cap, and only for somebody who is
+# signed in: a multipart body is read before the route can ask who sent it.
 # A bulk rental import carries a spreadsheet plus an optional archive of
-# photographs, so it is the one admin path allowed past the general cap. The
-# importer enforces its own limits on the sheet, the archive and every picture
-# inside it (server/rental_import.py), and the path is behind an authenticated
-# admin session with the rentals permission.
-LARGE_UPLOAD_PATHS = ("/api/admin/rentals/import/validate",)
+# photographs, and a backup carries the media library — without its own
+# allowance a real one was answered with a 413 before the restore saw it. Each
+# enforces its own limits on what is inside (server/rental_import.py,
+# server/backup.py), behind its own permission.
+LARGE_UPLOAD_PATHS = ("/api/admin/rentals/import/validate",
+                      "/api/admin/backup/inspect", "/api/admin/backup/restore")
 MAX_LARGE_BODY_BYTES = 110 * 1024 * 1024
 
 
@@ -77,10 +80,12 @@ CSP_FRAMEABLE = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 async def security_headers(request: Request, call_next):
     if request.method == "POST":
         length = request.headers.get("content-length")
-        cap = (MAX_LARGE_BODY_BYTES if request.url.path in LARGE_UPLOAD_PATHS
-               else MAX_BODY_BYTES)
-        if length and length.isdigit() and int(length) > cap:
-            return JSONResponse({"detail": "Request too large."}, status_code=413)
+        if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
+            allowed = (request.url.path in LARGE_UPLOAD_PATHS
+                       and int(length) <= MAX_LARGE_BODY_BYTES
+                       and admin_api.current_session(request) is not None)
+            if not allowed:
+                return JSONResponse({"detail": "Request too large."}, status_code=413)
     response = await call_next(request)
     frameable = request.url.path.startswith("/admin/visual/")
     response.headers["Content-Security-Policy"] = CSP_FRAMEABLE if frameable else CSP
@@ -394,10 +399,8 @@ async def catalogue_share_pdf(token: str):
     from . import catalogue_share as cs
 
     row = _share_or_404(token)
-    if not row.get("allow_pdf") or not row.get("pdf_file"):
-        raise HTTPException(status_code=404, detail="Not found")
-    path = cs.pdf_dir() / str(row["pdf_file"])
-    if not path.exists():
+    path = cs.pdf_path(row) if row.get("allow_pdf") else None
+    if path is None or not path.exists():
         raise HTTPException(status_code=404, detail="Not found")
     stamp = time.strftime("%Y-%m-%d", time.localtime(row.get("created_at") or time.time()))
     name = f"Elite-Marcom-Catalogue-{str(row.get('market') or '').upper()}-{stamp}.pdf"
