@@ -125,7 +125,9 @@ def test_the_hero_is_the_approved_composition_and_is_not_rebuilt():
 @measured
 def test_the_cover_is_exactly_one_page_and_the_product_follows():
     doc = pymupdf.open(stream=one_product_pdf(), filetype="pdf")
-    assert doc.page_count == 2
+    # the cover, the product, and the approved back cover that closes a KSA one
+    assert doc.page_count == 3
+    assert "Item 0" in doc[1].get_text() and "Item 0" not in doc[0].get_text()
     assert doc[0].rect.width == pytest.approx(595.2755905511812, abs=0.001)
     assert doc[0].rect.height == pytest.approx(841.8897637795277, abs=0.001)
 
@@ -250,7 +252,8 @@ def test_the_orange_field_is_the_approved_contour():
 
 
 def test_the_two_shadings_are_vector_and_carry_the_approved_stops():
-    pdf = one_product_pdf()
+    # a UAE document, because it has no back cover and so no other shading
+    pdf = one_product_pdf("uae")
     assert pdf.count(b"/ShadingType") == 2, "background and field, both vector"
     assert cover.GROUND_STOPS[0] == (0.00, "#FFFFFF")
     assert cover.GROUND_STOPS[-1] == (1.00, "#F4F2F0")

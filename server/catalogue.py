@@ -25,6 +25,7 @@ from reportlab.pdfgen import canvas
 
 from reportlab.pdfbase.pdfmetrics import stringWidth
 
+from . import back_cover
 from .exports import (GREY, INK, LINE, ORANGE, PAGE_H, PAGE_W, _draw_contained,
                       _image_box, _wrap, logo_reader)
 
@@ -1650,6 +1651,9 @@ class Document:
         self.drawn += 1
 
     def finish(self) -> bytes:
+        # the approved closing page, for a market that has one; it takes no
+        # page number, so nothing the contents list or a footer says moves
+        back_cover.draw(self.c, self.market)
         self.c.save()
         pdf = self.buf.getvalue()
         assert_price_free(pdf)
