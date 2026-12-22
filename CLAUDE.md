@@ -1162,6 +1162,16 @@ documentation). Non-negotiable rules from it:
   end of the picture only, because a phone may put a film behind it. Pillow
   calls many phones' JPEGs `MPO`, so ask `_sniff` what a file is and not
   `im.format`.
+- **An uploaded file is stored on a worker thread** (`admin_api._stored`: the
+  library, site artwork, the logo and favicon, the 3D model), because a
+  visitor waited five seconds while three people uploaded photographs. One at
+  a time: the others wait on the event loop, not on one of the threads the
+  website needs. The thread holds `maintenance.writing()` itself and gives its
+  memory back. `media._one_picture` is held while a picture is decoded,
+  whoever asks, so an upload and an import check never have two in memory.
+  The website is read meanwhile, so write a file it shows with `media._put`,
+  never `write_bytes`; a library file and its row are changed together, under
+  `aa._lock`.
 - **A picture in the Media library knows where it hangs.**
   `media.library_usage()` finds a file by looking for its own `/media/<name>`
   address inside the stores that can hold one — `collection_items`, `designs`,

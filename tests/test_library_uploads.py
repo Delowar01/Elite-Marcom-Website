@@ -1,0 +1,273 @@
+"""Pictures are stored on a worker thread. All of it was done where every
+request is answered, and a visitor waited up to three seconds for the home
+page while somebody uploaded photographs."""
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import threading
+import time
+import weakref
+from pathlib import Path
+
+import anyio
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from server import adminauth as aa
+from server import maintenance, media, memory
+from server import rental_import as ri
+from server.main import app
+
+client = TestClient(app)
+OWNER = "owner@elitemarcom.com"
+ARTWORK = "assets/about/creative-collage.webp"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def admin(tmp_path_factory):
+    d = tmp_path_factory.mktemp("uploads")
+    was = aa._DB_PATH, media.MEDIA_DIR, media.GLB_DIR, media.OVERRIDES_DIR
+    aa._DB_PATH, aa._local = d / "admin.db", threading.local()
+    media.MEDIA_DIR, media.GLB_DIR, media.OVERRIDES_DIR = d / "media", d / "media" / "glb", d / "overrides"
+    client.post("/api/admin/bootstrap", json={"email": OWNER, "name": "Owner",
+                                              "password": "correct-horse-battery", "setupCode": ""})
+    r = client.post("/api/admin/login", json={"email": OWNER, "password": "correct-horse-battery"}).json()
+    client.post("/api/admin/2fa/verify", json={"pending": r["pending"],
+                                               "code": aa._totp_at(r["secret"], int(time.time() // 30))})
+    yield
+    client.post("/api/admin/logout")
+    aa._local = threading.local()
+    aa._DB_PATH, media.MEDIA_DIR, media.GLB_DIR, media.OVERRIDES_DIR = was
+
+
+def png(color="red", size=(640, 400)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+GLB = b"glTF" + (2).to_bytes(4, "little") + b"\0" * 200
+ROUTES = {
+    "library": ("/api/admin/media/upload", {"alt": "x"}, png()),
+    "artwork": ("/api/admin/media/replace-asset", {"path": ARTWORK}, png()),
+    "logo": ("/api/admin/brand/identity", {"slot": "pdfLogo"}, png()),
+    "favicon": ("/api/admin/brand/identity", {"slot": "favicon"}, png()),
+    "model": ("/api/admin/glb/upload", {}, GLB),
+}
+
+
+def csrf():
+    return {"X-CSRF": client.get("/api/admin/me").json()["csrf"]}
+
+
+def send(browser, what="library", data=None):
+    path, form, file = ROUTES[what]
+    return browser.post(path, data=form, files={"file": ("a.png", data or file, "image/png")})
+
+
+def upload(data) -> dict:
+    res = client.post("/api/admin/media/upload", headers=csrf(), files={"file": ("a.png", data, "image/png")})
+    assert res.status_code == 200, res.text
+    return res.json()["item"]
+
+
+def at_once(work):
+    """Run `work(browser)` with every request on one event loop, as on the server."""
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                     cookies=dict(client.cookies), headers=csrf()) as browser:
+            return await work(browser)
+    return asyncio.run(run())
+
+
+async def soon(event):
+    for _ in range(500):
+        if event.is_set():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("it did not begin")
+
+
+class Held:
+    """Storing a file stops at `name`, until it is let go on."""
+
+    def __init__(self, monkeypatch, name="_scan"):
+        self.begun, self.go, self.times, real = threading.Event(), threading.Event(), 0, getattr(media, name)
+
+        def held(*args, **kwargs):
+            self.times += 1
+            self.begun.set()
+            assert self.go.wait(3), "nobody let it go on"
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(media, name, held)
+
+
+@pytest.mark.parametrize("what", list(ROUTES))
+def test_visitors_are_answered_while_a_file_is_stored(monkeypatch, what):
+    held, given_back = Held(monkeypatch), []
+    monkeypatch.setattr(memory, "give_back", lambda: given_back.append(threading.current_thread()))
+
+    async def work(browser):
+        first = asyncio.create_task(send(browser, what))
+        await soon(held.begun)
+        home = await browser.get("/")
+        second = asyncio.create_task(send(browser, what))      # waits for its turn, and is not refused
+        await asyncio.sleep(0.2)
+        assert not first.done() and not second.done() and held.times == 1
+        held.go.set()
+        return home, await first, await second
+
+    home, first, second = at_once(work)
+    assert home.status_code == 200 and b"Elite Marcom" in home.content
+    assert first.status_code == second.status_code == 200, first.text + second.text
+    assert held.times == 2
+    assert len(given_back) == 2 and threading.current_thread() not in given_back
+
+
+def test_only_one_picture_is_in_memory_whoever_asks(monkeypatch):
+    """Each may need half of what there is, and an import that is being
+    checked stores pictures as well."""
+    here, most, real = [], [], media._open_image
+
+    def _open_image(*args):
+        im = real(*args)
+        here.append(1)
+        weakref.finalize(im, here.pop)
+        most.append(len(here))
+        time.sleep(0.05)
+        return im
+
+    monkeypatch.setattr(media, "_open_image", _open_image)
+    monkeypatch.setattr(ri, "validate_rows", lambda *a: [
+        media.ingest_library_image(png((n, 0, 0)), "a.png", "", OWNER) for n in range(5)] and [])
+
+    async def work(browser):
+        check = browser.post("/api/admin/rentals/import/validate",
+                             files={"file": ("a.csv", b"id,name\nrent-a,A\n", "text/csv")})
+        return await asyncio.gather(check, *(send(browser, w) for w in ("library", "artwork", "logo", "favicon")))
+
+    assert [r.status_code for r in at_once(work)] == [200] * 5
+    assert len(most) == 9 and max(most) == 1
+
+
+def test_a_restore_waits_for_a_picture_whose_browser_has_gone(monkeypatch):
+    held = Held(monkeypatch)
+
+    async def work(browser):
+        async with anyio.create_task_group() as them:
+            them.start_soon(send, browser)
+            await soon(held.begun)
+            them.cancel_scope.cancel()
+            await_go = asyncio.get_running_loop().call_later
+            await_go(0.3, restore)
+            await_go(0.4, held.go.set)
+
+    def restore():
+        try:
+            with maintenance.alone(0):
+                said.append("in the middle of it")
+        except maintenance.Busy:
+            said.append("waits")
+
+    said = []
+    at_once(work)
+    assert said == ["waits"]
+
+
+def test_one_that_waits_for_its_turn_lets_a_restore_go_first(monkeypatch):
+    held, restored = Held(monkeypatch), []
+
+    def restore():
+        with maintenance.alone(8):
+            restored.append(held.times)
+            time.sleep(0.3)
+
+    async def work(browser):
+        first = asyncio.create_task(send(browser))
+        await soon(held.begun)
+        second = asyncio.create_task(send(browser, data=png("blue")))
+        await asyncio.sleep(0.2)
+        other = threading.Thread(target=restore)
+        other.start()
+        await asyncio.sleep(0.3)
+        held.go.set()
+        answers = await first, await second
+        other.join(10)
+        return answers
+
+    first, second = at_once(work)
+    assert first.status_code == 200 and restored == [1]
+    assert second.status_code == 503 and "backup is being restored" in second.json()["detail"]
+
+
+def test_nobody_is_shown_half_a_file():
+    """The website is read while a picture is stored, so the old one stays
+    whole until the new one is."""
+    for what, path in (("artwork", media.OVERRIDES_DIR / ARTWORK), ("logo", media.OVERRIDES_DIR / "pdf-logo.png"),
+                       ("favicon", media.OVERRIDES_DIR / "assets/favicon.png")):
+        url, form, _ = ROUTES[what]
+        for color in ("red", "blue"):
+            before = path.read_bytes() if color == "blue" else b""
+            reading = open(path, "rb") if color == "blue" else io.BytesIO()
+            res = client.post(url, data=form, headers=csrf(), files={"file": ("a.png", png(color), "image/png")})
+            assert res.status_code == 200, res.text
+            with reading:
+                assert reading.read() == before, what
+        assert path.read_bytes() != before
+    item = upload(png("green"))
+    with open(media.MEDIA_DIR / item["file"], "rb") as reading:
+        assert upload(png("green"))["id"] == item["id"]
+        assert Image.open(reading).size == (640, 400)
+        assert os.fstat(reading.fileno()).st_nlink == 0, "another file has taken its place"
+    with pytest.raises(OSError):
+        media._put(media.GLB_DIR, b"there is a folder of that name")
+    assert not [p for d in (media.MEDIA_DIR, media.OVERRIDES_DIR) for p in d.rglob("*.part")]
+
+
+@pytest.mark.parametrize("first", ["upload", "delete"])
+def test_a_picture_uploaded_again_while_it_is_deleted_is_there_or_gone(monkeypatch, first):
+    """And not in the list without a file."""
+    data = png("orange" if first == "upload" else "purple")
+    item, other = upload(data), []
+
+    def then(work, *args):                        # as soon as the first has moved its file
+        if not other:
+            other.append(threading.Thread(target=work, args=args))
+            other[0].start()
+            other[0].join(0.5)
+
+    replace, unlink = os.replace, Path.unlink
+
+    def replaced(*args):
+        replace(*args)
+        then(media.library_delete, item["id"])
+
+    def unlinked(self, *args, **kwargs):
+        if self.name == item["file"]:
+            then(media.ingest_library_image, data, "a.png", "", OWNER)
+        unlink(self, *args, **kwargs)
+
+    if first == "upload":
+        monkeypatch.setattr(media.os, "replace", replaced)
+        media.ingest_library_image(data, "a.png", "", OWNER)
+    else:
+        monkeypatch.setattr(Path, "unlink", unlinked)
+        assert media.library_delete(item["id"])
+    other[0].join(5)
+    listed = item["file"] in {m["file"] for m in media.library_list()}
+    assert (media.MEDIA_DIR / item["file"]).is_file() == listed == (first == "delete")
+
+
+def test_what_is_refused_is_refused_as_before():
+    for what, data, status in (("library", b"no picture" * 20, 400), ("artwork", b"no picture" * 20, 400),
+                               ("favicon", png(size=(64, 64)), 400), ("model", b"no model" * 20, 400)):
+        url, form, _ = ROUTES[what]
+        res = client.post(url, data=form, headers=csrf(), files={"file": ("a.png", data, "image/png")})
+        assert res.status_code == status and isinstance(res.json()["detail"], str), what
+    assert client.post("/api/admin/media/upload", files={"file": ("a.png", png(), "image/png")}).status_code == 403
+    upload(png())                                 # and nothing is left locked

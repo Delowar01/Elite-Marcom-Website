@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 
 import pytest
@@ -29,7 +30,7 @@ def admin(tmp_path_factory):
 
     runtime = tmp_path_factory.mktemp("jobs-admin")
     aa._DB_PATH = runtime / "admin.db"
-    aa._conn = None
+    aa._local = threading.local()                 # no thread keeps the database it had
     content.PUBLISHED_DIR = runtime / "published" / "site"
     client.post("/api/admin/bootstrap", json={"email": "owner@elitemarcom.com", "name": "Owner",
                                               "password": "correct-horse-battery", "setupCode": ""})

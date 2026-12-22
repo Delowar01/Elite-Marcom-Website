@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
+import anyio.to_thread
 from fastapi import (APIRouter, File, Form, Header, HTTPException, Query, Request, Response,
                      UploadFile)
 from fastapi.concurrency import run_in_threadpool
@@ -25,7 +26,7 @@ from starlette.datastructures import UploadFile as StarletteUpload
 from starlette.requests import ClientDisconnect
 
 from . import adminauth as aa
-from . import blocks, config, maintenance, security
+from . import blocks, config, maintenance, memory, security
 
 router = APIRouter()
 
@@ -1500,6 +1501,27 @@ def _media_err(exc: Exception) -> HTTPException:
     raise exc
 
 
+_one_upload = anyio.CapacityLimiter(1)
+
+
+async def _stored(file: UploadFile, work):
+    """What `work` makes of the file, on a worker thread: the website goes on
+    answering. One at a time. The others wait here, where that takes none of
+    the threads the website needs, and before their file is read."""
+    def store():
+        try:
+            # a request that is given up ends before its thread does
+            with maintenance.writing():
+                return work(file.file.read())
+        finally:
+            memory.give_back()
+
+    try:
+        return await anyio.to_thread.run_sync(store, limiter=_one_upload)
+    except Exception as exc:
+        raise _media_err(exc)
+
+
 @router.get("/api/admin/media")
 async def admin_media(request: Request):
     require_perm(request, "media.manage")
@@ -1517,11 +1539,8 @@ async def admin_media_upload(request: Request, file: UploadFile = File(...),
     require_csrf(request, session, x_csrf)
     from . import media
 
-    data = await file.read()
-    try:
-        item = media.ingest_library_image(data, file.filename or "image", alt, session["email"])
-    except Exception as exc:
-        raise _media_err(exc)
+    item = await _stored(file, lambda data: media.ingest_library_image(
+        data, file.filename or "image", alt, session["email"]))
     aa.audit(session, "media.uploaded", "media",
              {"file": item["file"], "name": item["name"], "bytes": item["bytes"]},
              _ip_hash(request))
@@ -1574,11 +1593,7 @@ async def admin_media_replace(request: Request, path: str = Form(...),
     require_csrf(request, session, x_csrf)
     from . import media
 
-    data = await file.read()
-    try:
-        result = media.replace_site_asset(path, data, session["email"])
-    except Exception as exc:
-        raise _media_err(exc)
+    result = await _stored(file, lambda data: media.replace_site_asset(path, data, session["email"]))
     aa.audit(session, "asset.replaced", "media", result, _ip_hash(request))
     return result
 
@@ -1650,11 +1665,7 @@ async def admin_brand_identity(request: Request, slot: str = Form(...),
     require_csrf(request, session, x_csrf)
     from . import media
 
-    data = await file.read()
-    try:
-        media.set_identity(slot, data, session["email"])
-    except Exception as exc:
-        raise _media_err(exc)
+    await _stored(file, lambda data: media.set_identity(slot, data, session["email"]))
     aa.audit(session, "brand.identity_replaced", "brand", {"slot": slot}, _ip_hash(request))
     return {"ok": True}
 
@@ -1688,11 +1699,7 @@ async def admin_glb_upload(request: Request, file: UploadFile = File(...),
     require_csrf(request, session, x_csrf)
     from . import media
 
-    data = await file.read()
-    try:
-        result = media.glb_upload(data, file.filename or "model.glb")
-    except Exception as exc:
-        raise _media_err(exc)
+    result = await _stored(file, lambda data: media.glb_upload(data, file.filename or "model.glb"))
     aa.audit(session, "glb.uploaded", "brand", result, _ip_hash(request))
     return result
 

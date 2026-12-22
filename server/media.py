@@ -10,8 +10,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
+import secrets
+import threading
 import time
+from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 
@@ -131,6 +135,35 @@ def _encode(im, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
     return buf.getvalue()
 
 
+_one_picture = threading.Lock()
+
+
+def _as_we_keep_it(data: bytes, fmt: str, max_dim: int = LIBRARY_MAX_DIM) -> bytes:
+    """An uploaded picture, encoded again. One at a time, whoever asks: it may
+    need half of the memory there is, and uploads and the check of an import
+    are on threads of their own."""
+    with _one_picture:
+        return _encode(_open_image(data, max_dim), fmt, max_dim)
+
+
+@contextmanager
+def _written(target: Path, data: bytes):
+    """`data`, whole, beside the file it is to be: `os.replace` it with that.
+    The website is read meanwhile, and nobody is to be shown half a file."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid():x}-{secrets.token_hex(8)}.part")
+    try:
+        tmp.write_bytes(data)
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _put(target: Path, data: bytes) -> None:
+    with _written(target, data) as tmp:
+        os.replace(tmp, target)
+
+
 #: the third is an "on" with more letters after it, up to an equals sign. It is
 #: looked for once in every run of letters and not from each "on" there is: two
 #: megabytes of "onononon" would be read a million times over, and nothing else
@@ -168,16 +201,15 @@ def ingest_library_image(data: bytes, orig_name: str, alt: str, by: str) -> dict
     from . import adminauth as aa
 
     _scan(data)
-    im = _open_image(data)
-    encoded = _encode(im, "webp")
+    encoded = _as_we_keep_it(data, "webp")
     digest = hashlib.sha256(encoded).hexdigest()[:16]
     file_name = f"{digest}.webp"
-    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    (MEDIA_DIR / file_name).write_bytes(encoded)
     from PIL import Image
 
     saved = Image.open(io.BytesIO(encoded))
-    with aa._lock:
+    # the file and its entry together, or a delete could come between them
+    with _written(MEDIA_DIR / file_name, encoded) as tmp, aa._lock:
+        os.replace(tmp, MEDIA_DIR / file_name)
         conn = aa._connect()
         existing = conn.execute("SELECT id FROM media WHERE file=?", (file_name,)).fetchone()
         if existing:
@@ -377,10 +409,10 @@ def library_delete(media_id: int) -> bool:
             return False
         conn.execute("DELETE FROM media WHERE id=?", (media_id,))
         conn.commit()
-    try:
-        (MEDIA_DIR / Path(row["file"]).name).unlink(missing_ok=True)
-    except OSError:
-        pass
+        try:
+            (MEDIA_DIR / Path(row["file"]).name).unlink(missing_ok=True)
+        except OSError:
+            pass
     return True
 
 
@@ -501,12 +533,9 @@ def replace_site_asset(rel_path: str, data: bytes, by: str) -> dict:
     elif ext == ".glb":
         raise MediaError("Replace the 3D model from the Website & Brand → 3D hero section.")
     else:
-        im = _open_image(data, 4096)
         fmt = {"png": "png", "jpg": "jpeg", "jpeg": "jpeg"}.get(ext.lstrip("."), "webp")
-        out = _encode(im, fmt, max_dim=4096)
-    target = OVERRIDES_DIR / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(out)
+        out = _as_we_keep_it(data, fmt, 4096)
+    _put(OVERRIDES_DIR / rel, out)
     return {"path": rel, "bytes": len(out)}
 
 
@@ -550,29 +579,29 @@ def set_identity(slot: str, data: bytes, by: str) -> None:
     if cfg is None:
         raise MediaError("Unknown identity slot.")
     _scan(data)
-    OVERRIDES_DIR.mkdir(parents=True, exist_ok=True)
     if cfg["kind"] == "svg":
         check_svg(data)
-        target = OVERRIDES_DIR / cfg["path"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        return
-    im = _open_image(data)
-    if cfg["kind"] == "favicon":
-        if im.width < 128 or im.height < 128:
-            raise MediaError("Favicon source should be at least 128×128 px.")
-        for rel, size in _FAVICON_SIZES.items():
-            icon = im.copy().convert("RGBA")
-            icon.thumbnail((size, size))
-            buf = io.BytesIO()
-            icon.save(buf, format="PNG")
-            target = OVERRIDES_DIR / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(buf.getvalue())
-        return
-    # pdfLogo — transparent PNG used by reportlab documents
-    out = _encode(im, "png", max_dim=1800)
-    (OVERRIDES_DIR / cfg["path"]).write_bytes(out)
+        _put(OVERRIDES_DIR / cfg["path"], data)
+    elif cfg["kind"] == "favicon":
+        with _one_picture:
+            icons = _favicons(data)
+        for rel, icon in icons.items():
+            _put(OVERRIDES_DIR / rel, icon)
+    else:  # pdfLogo — transparent PNG used by reportlab documents
+        _put(OVERRIDES_DIR / cfg["path"], _as_we_keep_it(data, "png", 1800))
+
+
+def _favicons(data: bytes) -> dict[str, bytes]:
+    im, out = _open_image(data), {}
+    if im.width < 128 or im.height < 128:
+        raise MediaError("Favicon source should be at least 128×128 px.")
+    for rel, size in _FAVICON_SIZES.items():
+        icon = im.convert("RGBA")                 # always another one
+        icon.thumbnail((size, size))
+        buf = io.BytesIO()
+        icon.save(buf, format="PNG")
+        out[rel] = buf.getvalue()
+    return out
 
 
 def reset_identity(slot: str) -> None:
@@ -753,10 +782,9 @@ def glb_upload(data: bytes, orig_name: str) -> dict:
     if version != 2:
         raise MediaError("Only glTF 2.0 models are supported.")
     _scan(data)
-    GLB_DIR.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^\w-]", "", Path(orig_name).stem)[:40] or "model"
     name = f"{int(time.time())}-{safe}.glb"
-    (GLB_DIR / name).write_bytes(data)
+    _put(GLB_DIR / name, data)
     return {"file": name, "bytes": len(data)}
 
 
