@@ -1156,7 +1156,9 @@ documentation). Non-negotiable rules from it:
 - **A picture's size is read before it is decoded** (`media._open_image`):
   a photograph of 48 megapixels took 370 MB of the 512 there are. The limit
   depends on the kind (`MOST_PIXELS`), an ordinary JPEG above it is decoded at
-  half its size or less, and `_encode` makes no copy. Pillow calls many phones'
+  half its size or less, and `_encode` makes no copy. Ordinary is what libjpeg
+  can decode in one pass (`_in_one_pass`): of any other it keeps the whole
+  picture, whatever size it is asked for. Pillow calls many phones'
   JPEGs `MPO`, so ask `_sniff` what a file is and not `im.format`.
 - **A picture in the Media library knows where it hangs.**
   `media.library_usage()` finds a file by looking for its own `/media/<name>`
@@ -1251,11 +1253,14 @@ documentation). Non-negotiable rules from it:
   gone, and the thread itself holds `maintenance.writing()` while it stores
   pictures. After `CHECK_MAX_S` no further picture is begun, so there is an
   answer before the proxy gives up. **A file says nothing about the memory it
-  takes**: 25 KB of empty styles took 1.5 GB in openpyxl, and 5 KB that say
-  they are a million rows took 17 minutes. So a workbook is judged by its tags
-  before it is opened (`_too_much`), read `MAX_COLUMNS` wide whatever it says
-  of itself, and a CSV is read as a stream. The limits are measured; measure
-  again when openpyxl changes. An import that stops half way counts the rows it
+  takes**: 8 KB of empty styles, or 16 KB with one picture named a hundred
+  times, took all there is in openpyxl, and one sheet named 50,000 times hours.
+  Rules for what a workbook may hold were got round every time, so openpyxl
+  never runs in the website: a process of its own reads the workbook (`_reader`,
+  `python -m server.rental_import`) with `SHEET_MAX_MEMORY` and `SHEET_MAX_S`,
+  and whatever goes wrong ends with it. Windows has only the second limit. A
+  sheet is read `MAX_COLUMNS` wide whatever it says of itself, and a CSV as a
+  stream. An import that stops half way counts the rows it
   did not write as failed and says why. Items are matched on
   `id` — the permanent identifier, never the name — and the default is
   **skip**, so a re-import cannot overwrite. An update applies only the cells

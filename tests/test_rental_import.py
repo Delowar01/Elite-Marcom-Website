@@ -13,6 +13,7 @@ import csv
 import gc
 import io
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -843,18 +844,58 @@ def a_workbook(sheet: bytes = b"", strings: bytes = b"", styles: bytes = b"", mo
     return out.getvalue()
 
 
-@pytest.mark.parametrize("what", [
-    dict(styles=b"<a/>" * 400_000), dict(styles=b"<a " + b" ".join(b"a%x=''" % n for n in range(700_000)) + b"/>"),
-    dict(sheet=b"<row>" + b"<c/>" * 700_000 + b"</row>"), dict(strings=b"<si><t>a</t></si>" * 200_000),
-    dict(more={"xl/more.xml": b" " * 25 * MB}), dict(more={"xl/worksheets/a.xml": b"<!-- worksheet --><a>" + b"<a/>" * 400_000}),
-], ids=["styles", "attributes", "one row", "texts", "size", "called a sheet"])
-def test_a_workbook_that_would_take_the_server_is_refused_unopened(monkeypatch, what):
-    """25 KB of empty styles took 1.5 GB, and 50 KB of empty cells as much."""
-    monkeypatch.setattr("openpyxl.load_workbook", lambda *a, **k: pytest.fail("opened"))
-    blob = a_workbook(**what)
-    assert len(blob) < 4 * MB
-    with pytest.raises(ri.ImportError_, match="holds too much"):
-        ri.parse_sheet(blob, "a.xlsx")
+def hostile(kind: str) -> bytes:
+    """8 to 700 KB each. The first ones took all the memory there is, the last two hours."""
+    book = zipfile.ZipFile(io.BytesIO(a_workbook())).read("xl/workbook.xml")
+    return a_workbook(**{
+        "styles": lambda: dict(styles=b"<a/>" * 600_000),
+        "attributes": lambda: dict(styles=b"<a " + b" ".join(b"a%x=''" % n for n in range(900_000)) + b"/>"),
+        "one row": lambda: dict(sheet=b"<row>" + b"<c/>" * 1_000_000 + b"</row>"),
+        "begins like a picture": lambda: dict(more={"xl/theme/theme1.xml": b"\x89PNG\r\n\x1a\n" + bytes(300 * MB)}),
+        "styles that call themselves a sheet": lambda: dict(more={"xl/styles.xml": (
+            b"<worksheet %s><cellXfs>" % MAIN + b"<xf/>" * 600_000 + b"</cellXfs></worksheet>")}),
+        "one sheet named 50,000 times": lambda: dict(sheet=b"<row><c><v>1</v></c></row>" * 500, more={
+            "xl/workbook.xml": re.sub(rb"(<sheet [^>]*/>)", rb"\1" * 25_000, book)}),
+    }[kind]())
+
+
+@pytest.mark.parametrize("kind", ["styles", "attributes", "one row", "begins like a picture",
+                                  "styles that call themselves a sheet", "one sheet named 50,000 times"])
+def test_a_workbook_cannot_take_more_than_its_own_process_may(tmp_path, kind):
+    """There is always one more way to make openpyxl take everything: three
+    rounds of rules for what a workbook may hold were each got round. So it
+    is read by a process that is given so much memory and time and no more."""
+    (tmp_path / "a.xlsx").write_bytes(hostile(kind))
+    code = """if True:
+        import re, resource, sys, time
+        from server import rental_import as ri
+
+        def peak():
+            return int(re.search(r"VmHWM:\\s+(\\d+)", open("/proc/self/status").read())[1]) // 1024
+
+        data, ri.SHEET_MAX_S = open(sys.argv[1], "rb").read(), 8
+        was, began = peak(), time.monotonic()
+        try:
+            said = str(len(ri.parse_sheet(data, "a.xlsx")))
+        except ri.ImportError_ as exc:
+            said = str(exc)
+        print(peak() - was, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024,
+              int(time.monotonic() - began), said)
+    """
+    done = subprocess.run([sys.executable, "-c", code, str(tmp_path / "a.xlsx")], cwd=config.BASE_DIR,
+                          capture_output=True, text=True, timeout=40,
+                          env={**os.environ, "EM_RUNTIME_DIR": str(tmp_path / "rt")})
+    here, there, seconds, said = done.stdout.split(" ", 3)
+    assert int(here) < 20 and int(there) < 230 and int(seconds) < 12, done.stdout
+    assert "holds too much" in said or said == "1\n", "refused, or read within the limits"
+
+
+def test_a_workbook_that_cannot_be_read_at_all_says_so(monkeypatch):
+    with pytest.raises(ri.ImportError_, match="could not be opened as an Excel workbook"):
+        ri.parse_sheet(a_workbook(more={"xl/workbook.xml": b"<a"}), "a.xlsx")
+    monkeypatch.setattr(sys, "executable", "/nowhere/python")
+    with pytest.raises(ri.ImportError_, match="save it as CSV"):
+        ri.parse_sheet(a_workbook(), "a.xlsx")
 
 
 def test_the_longest_honest_workbook_is_read():
@@ -882,10 +923,10 @@ def test_rows_that_are_left_out_are_counted_and_not_made(monkeypatch):
     widest, rows = [], ri._rows
     with monkeypatch.context() as m:
         m.setattr(ri, "_rows", lambda sheet: rows([(n, widest.append(len(raw)) or raw) for n, raw in sheet]))
-        ri.parse_sheet(a_workbook(sheet.replace(b"1048576", b"9"), says=b'<dimension ref="A1:XFD9"/>'), "a.xlsx")
+        ri._workbook_rows(a_workbook(sheet.replace(b"1048576", b"9"), says=b'<dimension ref="A1:XFD9"/>'))
     assert max(widest) == ri.MAX_COLUMNS + 1
     began = time.process_time()
-    assert ri.parse_sheet(a_workbook(sheet, says=b'<dimension ref="A1:XFD1048576"/>'), "a.xlsx") == [
+    assert ri._workbook_rows(a_workbook(sheet, says=b'<dimension ref="A1:XFD1048576"/>')) == [
         {"_row": 1048576, "id": "a", "name": ""}]
     assert time.process_time() - began < 4
     with pytest.raises(ri.ImportError_, match="too many rows"):
@@ -1198,7 +1239,7 @@ def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch):
         ri.fetch_image_url("https://example.com/a.png")
 
 
-@pytest.mark.parametrize("name", ["good", "refused", "workbook"])
+@pytest.mark.parametrize("name", ["good", "refused"])
 def test_what_a_check_needed_goes_back_whichever_thread_it_was(tmp_path, name):
     """It is one of forty threads now, and each kept what it had used."""
     cells = [base_row(id=f"rent-{n}", **{f"c{i}": f"{n} {i}" for i in range(180)}) for n in range(1500)]
@@ -1207,8 +1248,6 @@ def test_what_a_check_needed_goes_back_whichever_thread_it_was(tmp_path, name):
     rows.writeheader()
     rows.writerows(cells + [cells[0]] * (600 if name == "refused" else 0))
     (tmp_path / "a.csv").write_text(wide.getvalue())
-    if name == "workbook":                        # whose parts refer to each other
-        (tmp_path / "a.csv").write_bytes(a_workbook(styles=b"<cellXfs>" + b"<xf/>" * 100_000 + b"</cellXfs>"))
     code = """if True:
         import gc, re, sys, threading
         import server.main
@@ -1308,6 +1347,42 @@ def test_and_an_ordinary_one_is_stored_exactly_as_before():
     buf = io.BytesIO()
     before.save(buf, "WEBP", quality=82, method=4)
     assert media._encode(media._open_image(data), "webp") == buf.getvalue()
+
+
+def a_jpeg_in_passes(size, mode, extra=0) -> bytes:
+    """Not progressive, and still one colour after the other: libjpeg then
+    keeps all of it, however small it is asked to make the picture. With
+    `extra`, progressive, and the last pass that many times more."""
+    buf = io.BytesIO()
+    Image.new(mode, size).save(buf, "JPEG", **({"progressive": True} if extra else {}))
+    data = buf.getvalue()
+    if extra:
+        last = data[data.rindex(b"\xff\xda"):-2]
+        return data[:-2] + last * extra + b"\xff\xd9"
+    head = data[:data.index(b"\xff\xda")]
+    n, body = len(mode), data[data.index(b"\xff\xda"):]
+    first = body[2 + int.from_bytes(body[2:4], "big"):-2]
+    one = lambda c: b"\xff\xda\x00\x08\x01" + body[5 + 2 * c:7 + 2 * c] + b"\x00\x3f\x00"
+    return head + b"".join(one(c) + first for c in range(n)) + b"\xff\xd9"
+
+
+def test_a_jpeg_that_has_to_be_kept_whole_may_not_be_that_large(monkeypatch):
+    """915 KB took more than the 512 MB there are."""
+    ordinary = io.BytesIO()
+    Image.new("CMYK", (6000, 5000)).save(ordinary, "JPEG")
+    assert media._open_image(ordinary.getvalue()).size == (3000, 2500)
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
+    for mode in ("RGB", "CMYK"):
+        with pytest.raises(media.MediaError, match="6000 × 5000"):
+            media._open_image(a_jpeg_in_passes((6000, 5000), mode))
+
+
+def test_a_jpeg_of_a_thousand_passes_is_not_decoded(monkeypatch):
+    """136 KB took 16 seconds, and 15 MB may be uploaded."""
+    assert media._open_image(a_jpeg_in_passes((640, 480), "RGB", 5)).size == (640, 480)
+    monkeypatch.setattr(ImageFile.ImageFile, "load", lambda self: pytest.fail("decoded"))
+    with pytest.raises(media.MediaError, match="ordinary JPEG"):
+        media._open_image(a_jpeg_in_passes((640, 480), "RGB", 1000))
 
 
 def test_a_photograph_with_a_second_one_inside_is_an_ordinary_jpeg():

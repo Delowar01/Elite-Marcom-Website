@@ -16,7 +16,6 @@ copy of the upload with them.
 from __future__ import annotations
 
 import csv
-import gc
 import io
 import ipaddress
 import json
@@ -24,6 +23,9 @@ import os
 import re
 import secrets
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -35,8 +37,8 @@ from . import config, maintenance, memory
 
 MAX_ROWS = 2000              # a spreadsheet longer than this is a mistake
 MAX_SHEET_BYTES = 12 * 1024 * 1024
-MAX_SHEET_UNPACKED = 24 * 1024 * 1024     # and a workbook once it is unpacked
-MAX_SHEET_MEMORY = 220 * 1024 * 1024      # `_too_much`; 2,000 full rows need half of it
+SHEET_MAX_MEMORY = 160 * 1024 * 1024      # for a workbook; 2,000 full rows need half of it
+SHEET_MAX_S = 45                          # and those a second or two
 MAX_CELL = 32_767            # characters, as in Excel
 MAX_COLUMNS = 250            # with a name; the template has 15
 MAX_SHEET_ROW = 1_048_576    # the last one a spreadsheet has
@@ -271,60 +273,76 @@ def _cell_text(value) -> str:
     return str(value)[:MAX_CELL].strip()
 
 
-#: the first tag of a part, after what may stand before it
-_ROOT_RE = re.compile(rb"(?:\xef\xbb\xbf)?\s*(?:<\?xml[^<>]*>\s*)?<(?:\w+:)?(\w+)")
-
-
 def _rows_from_xlsx(data: bytes) -> list[dict]:
+    """The rows of a workbook, read by a process of its own (`_reader`).
+
+    openpyxl takes what a file asks for: 8 KB of empty styles, or one picture
+    named a hundred times, took all the memory there is, and one sheet named
+    50,000 times would have taken hours. Rules for what a workbook may hold
+    were got round again and again. This ends with the process, whatever it is."""
+    too_much = ("That workbook holds too much. Please save only the sheet with the items, "
+                "or save it as CSV.")
+    with tempfile.TemporaryFile() as out:
+        try:
+            code = subprocess.run([sys.executable, "-W", "ignore", "-m", "server.rental_import"],
+                                  input=data, stdout=out, cwd=config.BASE_DIR,
+                                  timeout=SHEET_MAX_S).returncode
+        except subprocess.TimeoutExpired:
+            raise ImportError_(too_much) from None
+        except OSError:
+            raise ImportError_("Workbooks cannot be read just now. Please save it as CSV and "
+                               "upload that.") from None
+        out.seek(0)
+        if code == _REFUSED:
+            raise ImportError_(json.loads(out.read()))
+        if code:
+            raise ImportError_(too_much)
+        return [json.loads(line) for line in out]
+
+
+_REFUSED = 3
+
+
+def _reader() -> int:
+    """What that process does: a workbook in, a row of JSON for each line out,
+    or the sentence that says why not. Without its limits (on Windows, where
+    there is no `resource`) it is still a process that can be stopped."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_DATA, (SHEET_MAX_MEMORY, SHEET_MAX_MEMORY))
+        # should whoever waits for it be gone
+        resource.setrlimit(resource.RLIMIT_CPU, (SHEET_MAX_S, SHEET_MAX_S))
+    except ImportError:
+        pass
+    sys.modules["numpy"] = None       # openpyxl takes it if it is there, and it takes 30 MB
+    try:
+        rows = _workbook_rows(sys.stdin.buffer.read())
+    except ImportError_ as exc:
+        print(json.dumps(str(exc)))
+        return _REFUSED
+    for row in rows:
+        print(json.dumps(row))
+    return 0
+
+
+def _workbook_rows(data: bytes) -> list[dict]:
     try:
         from openpyxl import load_workbook
-    except ImportError:  # pragma: no cover - depends on the deployment
+    except ImportError:
         raise ImportError_(
             "XLSX support needs the openpyxl package. Install the site's requirements "
             "again, or save the sheet as CSV and upload that.")
     try:
-        if _too_much(data):
-            raise ImportError_("That workbook holds too much. Please save only the sheet "
-                               "with the items, or save it as CSV.")
-        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        try:
-            ws = wb["Items"] if "Items" in wb.sheetnames else wb[wb.sheetnames[0]]
-            # as wide as we read, and not as the sheet says it is: every row
-            # is filled up to there, and so is every row that is left out
-            return _rows(enumerate(ws.iter_rows(max_col=MAX_COLUMNS + 1, values_only=True), start=1))
-        finally:
-            wb.close()
-    except ImportError_:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+        ws = wb["Items"] if "Items" in wb.sheetnames else wb[wb.sheetnames[0]]
+        # as wide as we read, and not as the sheet says it is: every row is
+        # filled up to there, and so is every row that is left out
+        return _rows(enumerate(ws.iter_rows(max_col=MAX_COLUMNS + 1, values_only=True), start=1))
+    except (ImportError_, MemoryError):
         raise
     except Exception:
         raise ImportError_("That file could not be opened as an Excel workbook.")
-
-
-def _too_much(data: bytes) -> bool:
-    """Whether a workbook would take more memory than there is, before it is
-    opened. Its size says little: 25 KB of nothing but empty styles took 1.5 GB.
-    It is the tags that cost, up to 350 bytes each in a sheet and 640 in the
-    parts that are read as a whole, and their attributes, up to 380."""
-    from . import backup, media
-
-    total = memory_needed = 0
-    with backup._Archive(io.BytesIO(data), ZIP_READ_BYTES) as z:
-        for part in z.infolist():
-            with z.open(part) as fh:
-                piece = fh.read(4096)
-                if media._sniff(piece):
-                    continue                      # a picture in it is not read
-                total += part.file_size           # zipfile hands out no more than that
-                if total > MAX_SHEET_UNPACKED:
-                    return True
-                root = _ROOT_RE.match(piece)
-                a_tag = 350 if root and root[1] in (b"worksheet", b"sst") else 640
-                while piece:
-                    memory_needed += a_tag * piece.count(b"<") + 380 * piece.count(b"=")
-                    piece = fh.read(256 * 1024)
-            if memory_needed > MAX_SHEET_MEMORY:
-                return True
-    return False
 
 
 def _rows(sheet) -> list[dict]:
@@ -877,7 +895,6 @@ def check(sheet: bytes, filename: str, archive, options: dict, by: str) -> dict:
             why = str(exc)                        # and not what it was reading
         raise ImportError_(why)
     finally:
-        gc.collect()                              # a workbook's parts refer to each other
         memory.give_back()
 
 
@@ -1110,3 +1127,7 @@ def history_failures(entry_id: int) -> list[dict] | None:
         return json.loads(row["failures"])
     except ValueError:
         return []
+
+
+if __name__ == "__main__":
+    sys.exit(_reader())

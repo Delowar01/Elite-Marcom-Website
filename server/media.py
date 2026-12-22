@@ -47,11 +47,33 @@ def _sniff(data: bytes) -> str | None:
 
 
 #: How many pixels may be decoded. Pillow keeps 4 bytes of each, and the rest is
-#: what was measured on top: a PNG with transparency takes 10, a progressive JPEG
-#: as many, a WebP 19. An ordinary JPEG can be decoded at half its size, which a
-#: phone's 48 megapixels are: they were 370 MB of the 512 this process may have.
+#: what was measured on top: a PNG with transparency takes 10, a JPEG that comes
+#: in passes as many, a WebP 19. An ordinary JPEG can be decoded at half its
+#: size, which a phone's 48 megapixels are: they were 370 MB of the 512 this
+#: process may have.
 MOST_PIXELS = {"png": 25_000_000, "jpeg": 25_000_000, "webp": 12_500_000}
 MOST_PIXELS_JPEG = 60_000_000
+MOST_PASSES = 100            # of a JPEG; every one goes over the whole picture, and ten is usual
+
+
+def _in_one_pass(im, data: bytes) -> bool:
+    """Whether a JPEG can be decoded a line at a time. libjpeg's own rule: it is
+    not progressive, and its first pass has every colour in it. Of any other it
+    keeps the whole picture, however small it is asked to make it."""
+    at = 2
+    try:
+        while True:
+            at = data.index(b"\xff", at)          # as libjpeg looks for the next marker
+            while data[at] == 0xFF:
+                at += 1
+            marker = data[at]
+            at += 1
+            if marker == 0xDA:
+                return not im.info.get("progressive") and data[at + 2] == im.layers
+            if marker > 0x01 and not 0xD0 <= marker <= 0xD7:
+                at += int.from_bytes(data[at:at + 2], "big")
+    except (IndexError, ValueError):
+        return False
 
 
 def _open_image(data: bytes, max_dim: int = LIBRARY_MAX_DIM):
@@ -68,11 +90,14 @@ def _open_image(data: bytes, max_dim: int = LIBRARY_MAX_DIM):
         width, height = im.size
         pixels = width * height
         if pixels > MOST_PIXELS[kind]:
-            if kind != "jpeg" or im.info.get("progressive") or pixels > MOST_PIXELS_JPEG:
+            if kind != "jpeg" or pixels > MOST_PIXELS_JPEG or not _in_one_pass(im, data):
                 raise MediaError(f"That picture has too many pixels ({width} × {height}). Please "
                                  "save it smaller, or as an ordinary JPEG of up to 60 megapixels.")
             smaller = max_dim / max(width, height)
             im.draft(None, (int(width * smaller), int(height * smaller)))
+        if kind == "jpeg" and data.count(b"\xff\xda") > MOST_PASSES:
+            raise MediaError("That picture is saved in an unusual way. Please save it again as "
+                             "an ordinary JPEG.")
         im.load()
     except MediaError:
         raise
