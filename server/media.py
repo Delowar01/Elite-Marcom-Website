@@ -293,6 +293,31 @@ def shown(conn, files) -> set[str]:
     return found
 
 
+_published: dict = {}          # file -> (what it was when it was read, the addresses in it)
+
+
+def published_refs() -> dict[str, set[str]]:
+    """Which library files each published page shows, in both editions. There
+    may be six hundred of them, so one is read again only when it was replaced."""
+    global _published
+    from . import content as ct
+
+    now, out = {}, {}
+    for path in [*ct.PUBLISHED_DIR.glob("*.html"), *(ct.PUBLISHED_DIR / "ar").glob("*.html")]:
+        try:
+            st = path.stat()
+            was = st.st_ino, st.st_mtime_ns, st.st_size
+            entry = _published.get(path)
+            if entry is None or entry[0] != was:
+                entry = was, _media_refs(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue             # taken off meanwhile
+        now[path] = entry
+        out.setdefault(path.stem, set()).update(entry[1])
+    _published = now
+    return out
+
+
 def _public_href(page: str) -> str:
     from . import collections as co
     from . import content as ct
@@ -307,19 +332,25 @@ def _public_href(page: str) -> str:
     return "/" + ct.page_address(page)
 
 
+#: What a setting that can hold a link is called in the panel, and its screen.
+_SETTING_PLACE = {"announce": ("Announcement bar", "Link", "#operations"),
+                  "email": ("Emails", "Button link", "#email")}
+
+
 def library_usage() -> dict[str, list[dict]]:
     """Where each library image is placed: file name -> list of places.
 
     Found by looking for the image's own address inside the places an address
     can be stored — collection items, page designs, the keyed content model,
-    the vacancies and the rental inventory — rather than by walking a list of
-    known fields.
+    the vacancies, the settings and the rental inventory — rather than by
+    walking a list of known fields. And in the published pages: visitors see
+    those, whatever has been changed in the panel since.
     A schema that gains an image field later is therefore covered without
     anybody remembering to come back here.
 
     Each place carries two links because they answer different questions:
-    `href` is the live page, for "show me where this appears" (empty for a
-    vacancy that has none), and `adminHref` is the screen that owns it, for "let me change it".
+    `href` is the live page, for "show me where this appears" (empty where
+    there is none), and `adminHref` is the screen that owns it, for "let me change it".
     """
     from . import adminauth as aa
     from . import collections as co
@@ -356,6 +387,9 @@ def library_usage() -> dict[str, list[dict]]:
     for job in jobs.all_jobs():
         add(_media_refs(json.dumps(job)), "careers", f"Job post — {job.get('title') or job['id']}",
             f"#jobs/{job['id']}", f"/careers/{job['slug']}" if jobs.visible_on_site(job) else "")
+    for row in conn.execute("SELECT key, value FROM settings"):
+        page, what, admin_href = _SETTING_PLACE.get(row["key"].split(".")[0], ("Settings", row["key"], "#settings"))
+        add(_media_refs(row["value"]), page, what, admin_href, "")
     try:
         products, _ = ct.rentals_load()
     except Exception:
@@ -363,6 +397,18 @@ def library_usage() -> dict[str, list[dict]]:
     for item in products:
         add(_media_refs(json.dumps(item)), "rental",
             f"Rental item — {item.get('name') or item.get('id')}", "#rentals")
+
+    published = published_refs()
+    everywhere = {co.HEADER, co.FOOTER, "_global"}
+    for f in known & set().union(*published.values()):
+        here = {p["page"] for p in out.get(f, [])}
+        still = [] if here & everywhere else [p for p in labels if p not in here and f in published.get(p, ())]
+        if still:
+            what = "Published page" + (f" and {len(still) - 1} more" if still[1:] else "")
+            # publishing takes it off only when nothing puts it on again
+            what += "" if here else " — until the site is published again"
+            add({f}, still[0], what, "#pages")
+            out[f][-1]["published"] = True
     return out
 
 
@@ -389,6 +435,10 @@ def library_delete(media_id: int) -> bool:
     item = library_get(media_id)
     if item is not None:
         places = library_usage().get(item["file"]) or []
+        if places and all(p.get("published") for p in places):
+            raise MediaError(
+                f"Visitors still see this image ({places[0]['pageLabel']}). Publish the site "
+                "first — that takes it off the page, and then it can be deleted.")
         if places:
             where = ", ".join(f"{p['pageLabel']} — {p['what']}" for p in places[:4])
             more = f" and {len(places) - 4} more" if len(places) > 4 else ""

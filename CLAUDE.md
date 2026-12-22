@@ -1176,12 +1176,20 @@ documentation). Non-negotiable rules from it:
 - **A picture in the Media library knows where it hangs.**
   `media.library_usage()` finds a file by looking for its own `/media/<name>`
   address inside the stores that can hold one — `collection_items`, `designs`,
-  `content`, the vacancies and the rental inventory — rather than by a list of
-  known fields, so a schema that gains an image field later is covered without
-  anyone coming back. A new **store** is not: add it there and in
-  `media.shown`, which answers the same for a restore. Each hit carries `href`
-  (the live page, for "show me"; empty for a vacancy that is not published)
-  and `adminHref` (the screen that owns it, for "let me change it").
+  `content`, the vacancies, the settings and the rental inventory — rather than
+  by a list of known fields, so a schema that gains an image field later is
+  covered without anyone coming back. A new **store** is not: add it there and
+  in `media.shown`, which answers the same for a restore. Each hit carries
+  `href` (the live page, for "show me"; empty for a vacancy that is not
+  published, and for a setting) and `adminHref` (the screen that owns it, for
+  "let me change it"). **The published pages count too** (`published_refs`,
+  both editions, a file read again only when it was replaced): a picture taken
+  off a page in the panel is there for visitors until the next **Publish
+  site**, which is what the refusal then says. `shown` does not need them,
+  because a restore deletes no file of the library. Saved versions do **not**
+  keep a picture: ten of them would hold on to every picture for months. Going
+  back to one can bring a page back without it, and the panel says so before a
+  delete.
   `library_delete` refuses
   an image that is still placed: the file would go, the page would keep
   pointing at it, and a broken picture on the live site is how you would find

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1024,6 +1025,111 @@ def test_the_panel_knows_where_every_library_image_is_placed():
     gone = client.post(f"/api/admin/media/{item['id']}/delete", headers=_csrf())
     assert gone.status_code == 200, gone.text
     assert client.get(url).status_code == 404
+
+
+def test_a_picture_visitors_still_see_is_not_deleted():
+    """Taking it off a page in the panel is one thing, and the published page
+    another: that one goes on showing the picture until the next publish. It
+    could be deleted meanwhile, and the live home page had a broken picture."""
+    from server import content
+
+    item = client.post("/api/admin/media/upload", files={"file": ("live.png", _png_bytes(color="teal"), "image/png")},
+                       data={"alt": "Live"}, headers=_csrf()).json()["item"]
+    file, url = item["file"], "/media/" + item["file"]
+    placed = lambda: client.get("/api/admin/media").json()["placed"].get(file)
+    delete = lambda: client.post(f"/api/admin/media/{item['id']}/delete", headers=_csrf())
+    publish = lambda: client.post("/api/admin/pages-publish", headers=_csrf()).json()
+    design = lambda page, on: client.post(f"/api/admin/design/{page}", headers=_csrf(), json={"doc": {
+        "elements": {"[data-em-sec=s2]>img:nth-of-type(1)": {"attrs": {"src": url}}} if on else {}}}).raise_for_status()
+
+    client.post("/api/admin/collections/home-work/items", headers=_csrf(), json={"values": {
+        "title": "A new case", "meta": "Riyadh", "image": url, "link": "/projects"}}).raise_for_status()
+    assert publish()["pages"] and url in client.get("/").text
+    assert [p["what"] for p in placed()] == ["Home — selected work"], "in both, and named once"
+
+    client.post("/api/admin/collections/home-work/reset", headers=_csrf()).raise_for_status()
+    assert url in client.get("/").text, "visitors still see it"
+    assert placed() == [{"page": "index", "pageLabel": "Home", "href": "/", "adminHref": "#pages", "published": True,
+                         "what": "Published page — until the site is published again"}]
+    refused = delete()
+    assert refused.status_code == 400
+    assert "Visitors still see this image (Home)" in refused.json()["detail"]
+    assert "Publish the site" in refused.json()["detail"] and client.get(url).status_code == 200
+
+    # placed somewhere else by now: publishing alone does not free it, so it does not say so
+    design("about", True)
+    assert [(p["page"], p["what"]) for p in placed()] == [("about", "Page design"), ("index", "Published page")]
+    assert "still on the site" in delete().json()["detail"]
+    publish()
+    assert [p["page"] for p in placed()] == ["about"] and url not in client.get("/").text
+
+    # on many pages it is said once, and the other edition counts as well
+    design("about", False)
+    (content.PUBLISHED_DIR / "ar").mkdir(parents=True, exist_ok=True)
+    for name in ("services.html", "ar/contact.html", "ar/services.html"):
+        (content.PUBLISHED_DIR / name).write_text(f'<img src="{url}">', encoding="utf-8")
+    assert [(p["page"], p["what"]) for p in placed()] == [
+        ("services", "Published page and 1 more — until the site is published again")]
+    # nobody is shown a file of a page there is none of
+    (content.PUBLISHED_DIR / "no-such-page.html").write_text(url, encoding="utf-8")
+    assert placed()[0]["what"].startswith("Published page and 1 more")
+
+    # what is in the footer is on every page anyway
+    client.post("/api/admin/collections/footer-more/items", headers=_csrf(),
+                json={"values": {"label": "Profile", "link": url}}).raise_for_status()
+    publish()
+    assert url in client.get("/").text and [p["page"] for p in placed()] == ["_footer"]
+    client.post("/api/admin/collections/footer-more/reset", headers=_csrf()).raise_for_status()
+
+    publish()
+    assert not placed()
+    assert delete().status_code == 200 and client.get(url).status_code == 404
+
+
+def test_the_published_pages_are_read_once(monkeypatch):
+    """There may be six hundred of them, and the Media screen asks each time."""
+    from pathlib import Path
+
+    from server import content, media
+
+    client.post("/api/admin/pages-publish", headers=_csrf()).raise_for_status()
+    media.published_refs()
+    opened, real = [], Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: opened.append(self.name) or real(self, *a, **k))
+    media.published_refs()
+    assert opened == []
+    # one that was replaced is, though it is as long as before
+    page = content.PUBLISHED_DIR / "about.html"
+    was = page.stat()
+    for name in ("aaaa.webp", "bbbb.webp"):
+        new = page.with_suffix(".tmp")
+        new.write_text("/media/" + name, encoding="utf-8")
+        os.utime(new, ns=(was.st_atime_ns, was.st_mtime_ns))
+        new.replace(page)
+        assert media.published_refs()["about"] == {name}
+    assert opened == ["about.html"] * 2
+    client.post("/api/admin/pages-publish", headers=_csrf()).raise_for_status()
+
+
+def test_a_picture_a_setting_links_to_is_placed():
+    """`media.shown` knew these and the library did not: the button of an
+    email or of the notice at the top led nowhere after a delete."""
+    item = client.post("/api/admin/media/upload", files={"file": ("link.png", _png_bytes(color="navy"), "image/png")},
+                       data={"alt": "Linked"}, headers=_csrf()).json()["item"]
+    url = "/media/" + item["file"]
+    keys = ("announce.link", "email.form.contact.buttonUrl")
+    assert [aa.setting_get(key) for key in keys] == [None, None]
+    aa.setting_set("announce.link", url)
+    aa.setting_set("email.form.contact.buttonUrl", "https://www.elitemarcom.com" + url)
+    places = client.get("/api/admin/media").json()["placed"][item["file"]]
+    assert {(p["pageLabel"], p["href"], p["adminHref"]) for p in places} == {
+        ("Announcement bar", "", "#operations"), ("Emails", "", "#email")}
+    delete = lambda: client.post(f"/api/admin/media/{item['id']}/delete", headers=_csrf())
+    assert delete().status_code == 400
+    conn = aa._connect()
+    conn.execute("DELETE FROM settings WHERE key IN (?,?)", keys)
+    conn.commit()
+    assert delete().status_code == 200
 
 
 def test_a_site_asset_says_which_pages_it_appears_on():

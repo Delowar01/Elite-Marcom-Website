@@ -3121,6 +3121,10 @@
           card.querySelector("[data-del]").addEventListener("click", function () {
             var file = card.getAttribute("data-file");
             var where = (d.placed || {})[file] || [];
+            if (where.length && where.every(function (w) { return w.published; })) {
+              return alert("Visitors still see this image (" + where[0].pageLabel + "). Publish the site " +
+                "first — that takes it off the page, and then it can be deleted.");
+            }
             if (where.length) {
               /* the server refuses this too — asking first saves a round trip
                  and says the same thing in the same words */
@@ -3129,7 +3133,8 @@
                 "). Take it off there first — deleting it now would leave a " +
                 "broken picture on the page.");
             }
-            if (!confirm("Delete this image from the library? Nothing is using it.")) return;
+            if (!confirm("Delete this image from the library? Nothing is using it. " +
+                "Going back to an earlier version of the site that showed it would bring the page back without it.")) return;
             api("/api/admin/media/" + id + "/delete", {}).then(function (r2) {
               r2.ok ? (toast("Deleted."), views.media()) : apiErr(r2);
             });
