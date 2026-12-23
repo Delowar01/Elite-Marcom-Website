@@ -11,15 +11,19 @@ from __future__ import annotations
 import asyncio
 import csv
 import gc
+import gzip
 import io
+import itertools
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
 import tracemalloc
 import zipfile
+import zlib
 
 import anyio
 import httpx
@@ -911,7 +915,7 @@ def test_a_process_ends_when_its_time_is_over_though_nobody_waits_for_it():
         apart.child(work, 100_000_000, 1, 1000)
     """
     done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", timeout=20)
-    assert done.returncode < 0
+    assert done.returncode == -signal.SIGXCPU     # and not as if the system had ended it
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/self/oom_score_adj"), reason="only Linux has it")
@@ -922,6 +926,21 @@ def test_should_memory_run_out_the_website_is_not_the_one_to_go():
     """
     done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=subprocess.PIPE, timeout=20)
     assert done.stdout == b"1000\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no limits for a process")
+def test_a_lower_limit_of_the_system_is_kept():
+    """Asked for more than that, it refuses, and nothing could be read ever again."""
+    code = """if True:
+        import resource
+        from server import apart
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4000, 4000))
+        apart.child(lambda data, out: out.write(b"%d %d %d" % tuple(
+            resource.getrlimit(w)[1] for w in (resource.RLIMIT_DATA, resource.RLIMIT_FSIZE, resource.RLIMIT_CPU))),
+            10**8, 9, 5000)
+    """
+    done = subprocess.run([sys.executable, "-c", code], cwd=config.BASE_DIR, input=b"", stdout=subprocess.PIPE, timeout=20)
+    assert done.stdout == b"100000000 4000 10"
 
 
 def test_one_long_text_in_every_cell_is_too_much_text(monkeypatch):
@@ -962,12 +981,13 @@ def test_a_workbook_that_cannot_be_read_at_all_says_so(monkeypatch):
     assert ri.parse_sheet(a_workbook(b"<row><c t='str'><v>id</v></c></row>"), "a.xlsx") == []
 
 
-def test_a_reading_that_is_stopped_from_outside_is_too_much(monkeypatch, tmp_path):
-    """As by the limit of its processor time, or by a system that needs the memory."""
-    (tmp_path / "python").write_text("#!/bin/sh\nkill -9 $$\n")
+@pytest.mark.parametrize("by, says", [("XCPU", "holds too much"), ("KILL", "cannot be read just now")])
+def test_a_reading_that_is_stopped(monkeypatch, tmp_path, by, says):
+    """By the limit of its processor time, or by a system that needs the memory."""
+    (tmp_path / "python").write_text(f"#!/bin/sh\nkill -{by} $$\n")
     (tmp_path / "python").chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
-    with pytest.raises(ri.ImportError_, match="holds too much"):
+    with pytest.raises(ri.ImportError_, match=says):
         ri.parse_sheet(a_workbook(), "a.xlsx")
 
 
@@ -1305,23 +1325,33 @@ def test_a_check_answers_before_the_browser_gives_up(monkeypatch):
     assert d["rows"][1]["errors"] == []
 
 
-@pytest.mark.parametrize("what", ["head", "body"])
-def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch, what):
-    """Each piece came in time, and all of them took 28 times as long."""
-    async def drip(reader, writer):
-        try:
-            await reader.readuntil(b"\r\n\r\n")
-            writer.write(b"HTTP/1.1 200 OK\r\n" + (b"" if what == "head" else b"\r\n"))
-            while True:
-                writer.write(b"x")
-                await writer.drain()
-                await asyncio.sleep(0.05)
-        except ConnectionError:
-            pass
+@pytest.fixture
+def image_host(monkeypatch):
+    """A host of pictures that answers with these pieces, one after the other,
+    and the requests it had."""
+    def start(*pieces, wait=0, over_again=False):
+        asked = []
 
+        async def answer(reader, writer):
+            try:
+                asked.append((await reader.readuntil(b"\r\n\r\n")).lower())
+                for piece in itertools.chain(pieces, itertools.repeat(pieces[-1]) if over_again else ()):
+                    writer.write(piece)
+                    await writer.drain()
+                    await asyncio.sleep(wait)
+                writer.close()
+            except ConnectionError:
+                pass
+
+        _serve(monkeypatch, answer)
+        return asked
+    return start
+
+
+def _serve(monkeypatch, answer):
     def serve():
         async def run():
-            server = await asyncio.start_server(drip, "127.0.0.1", 0)
+            server = await asyncio.start_server(answer, "127.0.0.1", 0)
             port.append(server.sockets[0].getsockname()[1])
             ready.set()
             await asyncio.sleep(4)
@@ -1333,11 +1363,48 @@ def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch, what):
     monkeypatch.setattr(httpx.AsyncClient, "stream",
                         lambda self, method, url: real(self, method, f"http://127.0.0.1:{port[0]}/a.png"))
     monkeypatch.setattr(ri, "_public_ip", lambda host: None)
+
+
+@pytest.mark.parametrize("what", ["head", "body"])
+def test_nor_can_one_link_hold_it_a_few_bytes_at_a_time(monkeypatch, image_host, what):
+    """Each piece came in time, and all of them took 28 times as long."""
+    image_host(b"HTTP/1.1 200 OK\r\n" + (b"" if what == "head" else b"\r\n"), b"x", wait=0.05, over_again=True)
     monkeypatch.setattr(ri, "IMAGE_URL_TIMEOUT_S", 0.5)
     began = time.monotonic()
     with pytest.raises(ri.ImportError_, match="too long"):
         ri.fetch_image_url("https://example.com/a.png")
     assert time.monotonic() - began < 2
+
+
+@pytest.mark.parametrize("packed", ["gzip", "gzip, gzip", "deflate"])
+def test_what_a_link_answers_is_not_unpacked(image_host, packed):
+    """1,788 bytes packed twice were hundreds of MB before anybody looked at the size."""
+    body = zlib.compress(bytes(60_000_000)) if packed == "deflate" else gzip.compress(bytes(60_000_000))
+    body = gzip.compress(body) if packed == "gzip, gzip" else body
+    asked = image_host(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Encoding: " + packed.encode()
+                       + b"\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    tracemalloc.start()
+    try:
+        with pytest.raises(ri.ImportError_, match="compressed"):
+            ri.fetch_image_url("https://example.com/a.png")
+        assert tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
+    assert b"accept-encoding: identity\r\n" in asked[0]
+
+
+@pytest.mark.parametrize("says", [b"", b"Content-Encoding: identity\r\n"])
+def test_a_picture_behind_a_link_comes_as_it_is(image_host, says):
+    picture = png_bytes()
+    image_host(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n" + says + b"\r\n", picture[:50], picture[50:])
+    assert ri.fetch_image_url("https://example.com/a.png") == picture
+
+
+def test_an_answer_without_an_end_is_left_at_the_limit(monkeypatch, image_host):
+    image_host(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\n", bytes(1000), over_again=True)
+    monkeypatch.setattr(ri, "MAX_IMAGE_BYTES", 50_000)
+    with pytest.raises(ri.ImportError_, match="larger than"):
+        ri.fetch_image_url("https://example.com/a.png")
 
 
 @pytest.mark.parametrize("name", ["good", "refused"])

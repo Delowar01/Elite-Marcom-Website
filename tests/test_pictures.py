@@ -148,6 +148,13 @@ def test_a_site_icon_is_in_its_four_sizes_as_before(monkeypatch, tmp_path):
         media.set_identity("favicon", saved(noise(100, 200), "PNG"), "a@example.com")
 
 
+def test_a_site_icon_may_be_as_large_as_any_picture(monkeypatch, tmp_path):
+    monkeypatch.setattr(media, "OVERRIDES_DIR", tmp_path)
+    for data in (saved(Image.new("RGB", (5000, 5000), "red"), "JPEG"), saved(Image.new("RGBA", (5000, 5000), "red"), "PNG")):
+        media.set_identity("favicon", data, "a@example.com")
+        assert Image.open(tmp_path / "assets/favicon-64.png").size == (64, 64)
+
+
 def test_a_progressive_one_that_does_not_fit_is_not_called_damaged():
     """libjpeg keeps all of it, whatever size it is asked for, and says "broken
     data" when it has no room. As a phone saves one, 48 megapixels do fit."""
@@ -196,10 +203,10 @@ def test_what_is_no_picture_does_not_need_a_process(monkeypatch):
             media._picture(data, "webp")
 
 
-@pytest.mark.parametrize("how", ["not there", "broken"])
+@pytest.mark.parametrize("how", ["not there", "broken", "ended by the system"])
 def test_when_it_cannot_do_its_work_the_picture_is_not_blamed(monkeypatch, tmp_path, how):
-    (tmp_path / "python").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "python").write_text("#!/bin/sh\n" + ("exit 1" if how == "broken" else "kill -9 $$"))
     (tmp_path / "python").chmod(0o755)
-    monkeypatch.setattr(apart.sys, "executable", str(tmp_path / ("python" if how == "broken" else "none")))
+    monkeypatch.setattr(apart.sys, "executable", str(tmp_path / ("none" if how == "not there" else "python")))
     with pytest.raises(media.MediaError, match="cannot be read just now"):
         media._picture(saved(noise(64, 64), "PNG"), "webp")

@@ -41,7 +41,9 @@ def result(module: str, data: bytes, *args, seconds: int):
         out.seek(0)
         if code == _REFUSED:
             raise Refused(out.read().decode())
-        if code == _TOO_MUCH or code < 0:         # stopped by a signal, as by the limit of its time
+        # -9 is the system, which needed the memory for somebody else. Our own
+        # limits end it with another signal, or without one
+        if code == _TOO_MUCH or code < 0 and code != -9:
             raise TooMuch
         if code:
             raise OSError(f"{module} ended with {code}")
@@ -57,7 +59,11 @@ def child(work, most_memory: int, seconds: int, most_out: int) -> None:
         for what, most in ((resource.RLIMIT_DATA, most_memory), (resource.RLIMIT_FSIZE, most_out),
                            # should whoever waits for it be gone
                            (resource.RLIMIT_CPU, seconds)):
-            resource.setrlimit(what, (most, most))
+            last = most + (what == resource.RLIMIT_CPU)         # at the last second it is a -9, too
+            its = resource.getrlimit(what)[1]     # asked for more than the system gives, it refuses
+            if its != resource.RLIM_INFINITY:
+                most, last = min(most, its), min(last, its)
+            resource.setrlimit(what, (most, last))
         with open("/proc/self/oom_score_adj", "w") as f:      # and if one has to go, not the website
             f.write("1000")
     except (ImportError, OSError):

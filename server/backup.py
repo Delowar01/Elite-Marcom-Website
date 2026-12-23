@@ -1051,7 +1051,7 @@ def _clock(most: float):
     return in_time
 
 
-def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str], in_time
+def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str], in_time, trying: bool
                 ) -> tuple[list[tuple[Path, list]], int, int, int]:
     """Where each file may go: (writes, library files, share files, refused).
 
@@ -1059,7 +1059,8 @@ def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str
     must not be — a 16-hex picture, a 64-hex picture, a document some share in
     this same backup owns, a piece of replaceable artwork — then still has to
     land inside it, and the file has to be what the name says. `owned` is what
-    each document is called on this server.
+    each document is called on this server. `trying` is for a backup that was
+    just made: a logo that cannot be opened now does not stop it.
     """
     import hashlib
 
@@ -1085,7 +1086,8 @@ def _plan_files(members: dict[str, list], owned: dict[str, str], lapsed: set[str
             else:
                 media.check_svg(data)
         except pictures.NotNow as exc:
-            raise BackupError(f"{exc} Nothing was changed.")
+            if not trying:
+                raise BackupError(f"{exc} Nothing was changed.")
         except media.MediaError:
             return False
         return True
@@ -1278,7 +1280,7 @@ class _Plan:
             if stage is not None:
                 stage.close()
         self.writes, self.library, self.shared, files = _plan_files(
-            members, self.links.owned, self.links.lapsed, in_time)
+            members, self.links.owned, self.links.lapsed, in_time, trying=stage is None)
         self.refused += self.links.refused + broken + files
 
     def _put(self, key: str, row) -> None:

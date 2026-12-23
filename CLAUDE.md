@@ -1162,11 +1162,11 @@ documentation). Non-negotiable rules from it:
   write; whatever goes wrong ends with it, and it marks itself as the first to
   go if memory runs out. **One at a time**, whoever asks
   (`memory.one_at_a_time`), because the website and one of them are what there
-  is room for in 512 MB. Only `_TOO_MUCH`, a signal and the timeout are the
-  file's fault; for anything else the panel says that it cannot be read just
-  now. Windows has only the time limit. `server/pictures.py` needs next to
-  nothing of the server, because the process loads it for every picture: keep
-  it so. Never `Image.open` an upload anywhere else; the logo of the documents,
+  is room for in 512 MB. Only `_TOO_MUCH`, the timeout and a signal are the
+  file's fault, and not -9, which is the system taking the memory for somebody
+  else; for anything else the panel says that it cannot be read just now.
+  Windows has only the time limit. `server/pictures.py` needs next to nothing
+  of the server, because the process loads it for every picture: keep it so. Never `Image.open` an upload anywhere else; the logo of the documents,
   which every PDF opens, goes through it out of a backup as well.
 - **How large a picture may be** is known before it is decoded and depends on
   the kind (`MOST_PIXELS`); an ordinary JPEG above it, as a phone's 48
@@ -1298,8 +1298,9 @@ documentation). Non-negotiable rules from it:
   pictures. After `CHECK_MAX_S` no further picture is begun, so there is an
   answer before the proxy gives up. The workbook is
   read by a process of its own, as every file somebody sent (`server/apart.py`,
-  above). A picture's address has `IMAGE_URL_TIMEOUT_S` for all of its answer. A
-  sheet is read `MAX_COLUMNS` wide whatever it says of itself, and a CSV as a
+  above). A picture's address has `IMAGE_URL_TIMEOUT_S` for all of its answer,
+  which is taken as it comes (`aiter_raw`): 1,788 bytes packed twice ended the
+  server. A sheet is read `MAX_COLUMNS` wide whatever it says of itself, and a CSV as a
   stream. An import that stops half way counts the rows it
   did not write as failed and says why. Items are matched on
   `id` — the permanent identifier, never the name — and the default is

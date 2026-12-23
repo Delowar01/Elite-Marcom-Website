@@ -107,6 +107,8 @@ def _encoded(im, fmt: str, max_dim: int) -> bytes:
 def _work(data: bytes, out) -> None:
     fmt, sizes = sys.argv[1], [int(n) for n in sys.argv[2:]]
     im = _open(data, max(sizes) if fmt != "icon" else 2560)
+    if fmt == "icon":
+        im.thumbnail((2560, 2560))                # every size takes copies of it
     done = [_encoded(im, fmt, n) for n in sizes]
     out.write(json.dumps([len(d) for d in done]).encode() + b"\n")
     out.writelines(done)

@@ -321,6 +321,9 @@ def test_a_logo_that_cannot_be_read_just_now_is_not_left_out(stores, monkeypatch
     with pytest.raises(backup.BackupError, match="cannot be read just now.*Nothing was changed"):
         backup.restore(archive([("overrides/pdf-logo.png", before)]), "o@example.com")
     assert (media.OVERRIDES_DIR / "pdf-logo.png").read_bytes() == before and content_rows() == ["Kept"]
+    # and a backup is made all the same, with the logo in it
+    blob, made = backup.create()
+    assert made["refused"] == 0 and zipfile.ZipFile(io.BytesIO(blob)).read("overrides/pdf-logo.png") == before
 
 
 def test_the_logo_in_the_documents_is_stored_as_an_uploaded_one_is(stores):

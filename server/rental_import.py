@@ -497,8 +497,9 @@ def fetch_image_url(url: str) -> bytes:
 async def _download(url: str) -> bytes:
     import httpx
 
-    async with httpx.AsyncClient(timeout=IMAGE_URL_TIMEOUT_S, follow_redirects=False,
-                                 trust_env=False) as client, client.stream("GET", url) as res:
+    async with httpx.AsyncClient(timeout=IMAGE_URL_TIMEOUT_S, follow_redirects=False, trust_env=False,
+                                 headers={"Accept-Encoding": "identity"}
+                                 ) as client, client.stream("GET", url) as res:
         if res.status_code in (301, 302, 303, 307, 308):
             # a redirect is where an allowed host hands off to a private
             # one, so it is refused rather than followed
@@ -509,8 +510,13 @@ async def _download(url: str) -> bytes:
         ctype = (res.headers.get("content-type") or "").split(";")[0].strip().lower()
         if ctype and not ctype.startswith("image/"):
             raise ImportError_(f"That link is {ctype or 'not an image'}, not an image.")
+        # 1,788 bytes that were packed twice took all the memory there is, so
+        # nothing is unpacked here. We asked for the picture as it is
+        if res.headers.get("content-encoding", "identity").strip().lower() != "identity":
+            raise ImportError_("That image link sends the image compressed. Please put it "
+                               "in the ZIP file instead.")
         buf = bytearray()
-        async for chunk in res.aiter_bytes():
+        async for chunk in res.aiter_raw():
             buf += chunk
             if len(buf) > MAX_IMAGE_BYTES:
                 raise ImportError_("That image is larger than 15 MB.")
